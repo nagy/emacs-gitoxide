@@ -15,7 +15,10 @@ bindings and the `gitoxide` package adds lazy `cl-defstruct` types with
 - `gitoxide-core.el` — loads the module and sets `gitoxide-core-module-file`.
 - `gitoxide.el` — `cl-defstruct` records, collection sequences and `map.el` /
   `seq.el` methods.
+- `gitoxide-magit.el` — optional global minor mode advising
+  `magit-process-git` with a strict read-only whitelist and external fallback.
 - `test/` — ERT suites for each source unit and the shared Git fixture helper.
+  `gitoxide-magit-test.el` stubs Magit when it is unavailable.
 - `flake.nix` — crane dynamic-module build, the house Emacs package build, dev
   shells and treefmt.
 
@@ -58,10 +61,18 @@ on a revwalk only advance as far as needed, and subsetting methods return lists.
 Repository commit/tree/blob/log lookups peel to the requested kind; annotated
 tag lookup rejects lightweight tags with `user-error`.
 
+`gitoxide-magit.el` adds an optional global minor mode that advises
+`magit-process-git` with `:around`.  It matches exact read-only argv shapes
+with `pcase`, serves simple queries and supported log formats through the
+module, and falls back to external Git on any unsupported shape, non-zero
+status, stderr, remote directory, mailmap or module failure.
+
 ## Rules
 
 - Keep the module read-only. A write path breaks the safety argument for
   repository snapshots.
+- Keep `gitoxide-magit.el` to exact read-only whitelisted shapes with external
+  fallback; never intercept commands that can mutate repository state.
 - Keep `gitoxide-core.el` free of type policy: records and `map.el` / `seq.el`
   methods belong in `gitoxide.el`.
 - Keep opaque handles behind user pointers; do not convert whole trees, blobs

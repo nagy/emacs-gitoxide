@@ -12,7 +12,7 @@
 
 #![deny(unsafe_code)]
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 use emacs::{Env, IntoLisp, Result, Value, defun};
 use gix::{
@@ -249,6 +249,14 @@ fn rev_parse(repo: &RepositoryHandle, spec: Vec<u8>) -> Result<String> {
     let spec = gix::bstr::BString::from(spec);
     let id = repo.repo.rev_parse_single(gix::bstr::BStr::new(&spec))?;
     Ok(id.detach().to_string())
+}
+
+/// Resolve revision specification SPEC and return its abbreviated object id.
+#[defun]
+fn short_id(repo: &RepositoryHandle, spec: Vec<u8>) -> Result<String> {
+    let spec = gix::bstr::BString::from(spec);
+    let id = repo.repo.rev_parse_single(gix::bstr::BStr::new(&spec))?;
+    Ok(id.shorten()?.to_string())
 }
 
 /// Return the kind of object OID in REPO, or nil when it is absent.
@@ -1017,4 +1025,422 @@ fn revwalk_copy(revwalk: &RevwalkHandle) -> Result<RevwalkHandle> {
         revwalk.sort.clone(),
         revwalk.first_parent,
     )
+}
+
+// Log formatting
+
+enum LogToken {
+    Literal(Vec<u8>),
+    HashFull,
+    HashShort,
+    Decorate,
+    AuthorName,
+    AuthorEmail,
+    AuthorTime,
+    AuthorDate,
+    CommitterName,
+    CommitterEmail,
+    CommitterTime,
+    CommitterDate,
+    Subject,
+    Body,
+}
+
+fn log_err(message: impl Into<String>) -> emacs::Error {
+    emacs::Error::msg(message.into())
+}
+
+const fn parse_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_log_format(format: &[u8]) -> Result<(Vec<LogToken>, bool)> {
+    let mut tokens = Vec::new();
+    let mut literal = Vec::new();
+    let mut mailmap_sensitive = false;
+    let flush = |tokens: &mut Vec<LogToken>, literal: &mut Vec<u8>| {
+        if !literal.is_empty() {
+            tokens.push(LogToken::Literal(std::mem::take(literal)));
+        }
+    };
+    let mut index = 0;
+    while index < format.len() {
+        if format[index] != b'%' {
+            literal.push(format[index]);
+            index += 1;
+            continue;
+        }
+        flush(&mut tokens, &mut literal);
+        index += 1;
+        if index >= format.len() {
+            return Err(log_err("log format ends with a bare percent sign"));
+        }
+        match format[index] {
+            b'%' => literal.push(b'%'),
+            b'n' => literal.push(b'\n'),
+            b'H' => tokens.push(LogToken::HashFull),
+            b'h' => tokens.push(LogToken::HashShort),
+            b'D' => tokens.push(LogToken::Decorate),
+            b's' => tokens.push(LogToken::Subject),
+            b'B' => tokens.push(LogToken::Body),
+            b'a' => {
+                index += 1;
+                match format.get(index).copied() {
+                    Some(b'N') => {
+                        mailmap_sensitive = true;
+                        tokens.push(LogToken::AuthorName);
+                    }
+                    Some(b'n') => tokens.push(LogToken::AuthorName),
+                    Some(b'E') => {
+                        mailmap_sensitive = true;
+                        tokens.push(LogToken::AuthorEmail);
+                    }
+                    Some(b'e') => tokens.push(LogToken::AuthorEmail),
+                    Some(b't') => tokens.push(LogToken::AuthorTime),
+                    Some(b'd') => tokens.push(LogToken::AuthorDate),
+                    _ => return Err(log_err("unsupported log format token starting with %a")),
+                }
+            }
+            b'c' => {
+                index += 1;
+                match format.get(index).copied() {
+                    Some(b'N') => {
+                        mailmap_sensitive = true;
+                        tokens.push(LogToken::CommitterName);
+                    }
+                    Some(b'n') => tokens.push(LogToken::CommitterName),
+                    Some(b'E') => {
+                        mailmap_sensitive = true;
+                        tokens.push(LogToken::CommitterEmail);
+                    }
+                    Some(b'e') => tokens.push(LogToken::CommitterEmail),
+                    Some(b't') => tokens.push(LogToken::CommitterTime),
+                    Some(b'd') => tokens.push(LogToken::CommitterDate),
+                    _ => return Err(log_err("unsupported log format token starting with %c")),
+                }
+            }
+            b'x' => {
+                let Some(high) = format.get(index + 1).copied().and_then(parse_hex_digit) else {
+                    return Err(log_err("invalid log format hex escape"));
+                };
+                let Some(low) = format.get(index + 2).copied().and_then(parse_hex_digit) else {
+                    return Err(log_err("invalid log format hex escape"));
+                };
+                literal.push((high << 4) | low);
+                index += 2;
+            }
+            other => {
+                return Err(log_err(format!(
+                    "unsupported log format token %{}",
+                    char::from(other)
+                )));
+            }
+        }
+        index += 1;
+    }
+    flush(&mut tokens, &mut literal);
+    Ok((tokens, mailmap_sensitive))
+}
+
+const fn is_ascii_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
+}
+
+fn subject_bytes(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut started = false;
+    for line in message.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let is_blank = line.iter().all(|byte| is_ascii_whitespace(*byte));
+        if !started {
+            if is_blank {
+                continue;
+            }
+            started = true;
+        } else if is_blank {
+            break;
+        }
+        let mut end = line.len();
+        while end > 0 && is_ascii_whitespace(line[end - 1]) {
+            end -= 1;
+        }
+        if !out.is_empty() {
+            out.push(b' ');
+        }
+        out.extend_from_slice(&line[..end]);
+    }
+    out
+}
+
+fn peel_commit_id(repo: &gix::Repository, id: ObjectId) -> Option<ObjectId> {
+    repo.find_object(id)
+        .ok()?
+        .peel_to_kind(gix::objs::Kind::Commit)
+        .ok()
+        .map(|object| object.id)
+}
+
+fn resolve_ref_target_id(
+    repo: &gix::Repository,
+    reference: &gix::Reference<'_>,
+    depth: usize,
+) -> Option<ObjectId> {
+    if depth > 8 {
+        return None;
+    }
+    match reference.target() {
+        gix::refs::TargetRef::Object(id) => Some(id.to_owned()),
+        gix::refs::TargetRef::Symbolic(name) => {
+            let target = repo.find_reference(name).ok()?;
+            resolve_ref_target_id(repo, &target, depth + 1)
+        }
+    }
+}
+
+fn collect_decorations(repo: &gix::Repository) -> Result<HashMap<ObjectId, Vec<Vec<u8>>>> {
+    use gix::refs::TargetRef;
+
+    let snapshot = repo.config_snapshot();
+    if snapshot
+        .plumbing()
+        .raw_values("log.excludeDecoration")
+        .is_ok_and(|values| !values.is_empty())
+    {
+        return Err(log_err(
+            "log.excludeDecoration is not supported by the log fast path",
+        ));
+    }
+
+    let mut decorations: HashMap<ObjectId, Vec<Vec<u8>>> = HashMap::new();
+    let head = repo.head()?;
+    let head_ref = head.referent_name().map(|name| name.as_bstr().to_vec());
+    if let Some(id) = head.id().map(gix::Id::detach)
+        && let Some(commit_id) = peel_commit_id(repo, id)
+    {
+        let label = if let Some(name) = &head_ref {
+            let mut label = b"HEAD -> ".to_vec();
+            label.extend_from_slice(name);
+            label
+        } else {
+            b"HEAD".to_vec()
+        };
+        decorations.entry(commit_id).or_default().push(label);
+    }
+
+    let mut refs = Vec::new();
+    for reference in repo.references()?.all()? {
+        let reference = reference?;
+        let name = reference.name().as_bstr().to_vec();
+        if head_ref.as_deref() == Some(name.as_slice()) {
+            continue;
+        }
+        let is_displayed = name.starts_with(b"refs/heads/")
+            || name.starts_with(b"refs/remotes/")
+            || name.starts_with(b"refs/tags/")
+            || name == b"refs/stash";
+        if !is_displayed {
+            if name.starts_with(b"refs/notes/") {
+                continue;
+            }
+            return Err(log_err("unsupported decoration reference"));
+        }
+        let id = match reference.target() {
+            TargetRef::Object(id) => id.to_owned(),
+            TargetRef::Symbolic(_) => resolve_ref_target_id(repo, &reference, 0)
+                .ok_or_else(|| log_err("could not resolve symbolic decoration reference"))?,
+        };
+        refs.push((name, id));
+    }
+    refs.sort_by(|left, right| right.0.cmp(&left.0));
+    for (name, id) in refs {
+        let Some(commit_id) = peel_commit_id(repo, id) else {
+            continue;
+        };
+        let mut label = if name.starts_with(b"refs/tags/") {
+            b"tag: ".to_vec()
+        } else {
+            Vec::new()
+        };
+        label.extend_from_slice(&name);
+        decorations.entry(commit_id).or_default().push(label);
+    }
+    Ok(decorations)
+}
+
+fn has_mailmap(repo: &gix::Repository) -> bool {
+    if let Some(workdir) = repo.workdir()
+        && workdir.join(".mailmap").symlink_metadata().is_ok()
+    {
+        return true;
+    }
+    if repo.workdir().is_none()
+        && let Ok(mut head) = repo.head()
+        && let Ok(commit) = head.peel_to_commit()
+        && let Ok(tree) = commit.tree()
+        && tree.find_entry(".mailmap").is_some()
+    {
+        return true;
+    }
+    let snapshot = repo.config_snapshot();
+    for key in ["mailmap.file", "mailmap.blob"] {
+        if snapshot
+            .plumbing()
+            .raw_values(key)
+            .is_ok_and(|values| !values.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn append_literal(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend_from_slice(value);
+}
+
+fn format_commit(
+    commit: &gix::Commit<'_>,
+    tokens: &[LogToken],
+    decorations: Option<&HashMap<ObjectId, Vec<Vec<u8>>>>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let uses_message = tokens
+        .iter()
+        .any(|token| matches!(token, LogToken::Subject | LogToken::Body));
+    if uses_message {
+        let decoded = commit.decode()?;
+        if let Some(encoding) = decoded.encoding {
+            let bytes: &[u8] = encoding;
+            if !bytes.eq_ignore_ascii_case(b"utf-8") && !bytes.eq_ignore_ascii_case(b"utf8") {
+                return Err(log_err(
+                    "commit encoding conversion is not supported by the log fast path",
+                ));
+            }
+        }
+    }
+    let author = commit.author()?;
+    let committer = commit.committer()?;
+    for token in tokens {
+        match token {
+            LogToken::Literal(bytes) => append_literal(out, bytes),
+            LogToken::HashFull => append_literal(out, commit.id.to_string().as_bytes()),
+            LogToken::HashShort => {
+                let short = commit.id().shorten()?;
+                append_literal(out, short.to_string().as_bytes());
+            }
+            LogToken::Decorate => {
+                if let Some(refs) = decorations.and_then(|map| map.get(&commit.id)) {
+                    for (index, name) in refs.iter().enumerate() {
+                        if index > 0 {
+                            append_literal(out, b", ");
+                        }
+                        append_literal(out, name);
+                    }
+                }
+            }
+            LogToken::AuthorName => append_literal(out, author.name.as_ref()),
+            LogToken::AuthorEmail => append_literal(out, author.email.as_ref()),
+            LogToken::AuthorTime => {
+                append_literal(out, author.time()?.seconds.to_string().as_bytes());
+            }
+            LogToken::AuthorDate => {
+                let date = author
+                    .time()?
+                    .format(gix::date::time::format::DEFAULT)
+                    .map_err(|err| log_err(err.to_string()))?;
+                append_literal(out, date.as_bytes());
+            }
+            LogToken::CommitterName => append_literal(out, committer.name.as_ref()),
+            LogToken::CommitterEmail => append_literal(out, committer.email.as_ref()),
+            LogToken::CommitterTime => {
+                append_literal(out, committer.time()?.seconds.to_string().as_bytes());
+            }
+            LogToken::CommitterDate => {
+                let date = committer
+                    .time()?
+                    .format(gix::date::time::format::DEFAULT)
+                    .map_err(|err| log_err(err.to_string()))?;
+                append_literal(out, date.as_bytes());
+            }
+            LogToken::Subject => {
+                append_literal(out, &subject_bytes(commit.message_raw()?));
+            }
+            LogToken::Body => append_literal(out, commit.message_raw()?),
+        }
+    }
+    out.push(b'\n');
+    Ok(())
+}
+
+/// Format a read-only log listing for REPO.
+#[defun]
+fn log(
+    repo: &RepositoryHandle,
+    format: Vec<u8>,
+    rev: Option<Vec<u8>>,
+    max_count: Option<i64>,
+    no_walk: Value<'_>,
+    decorate_full: Value<'_>,
+    use_mailmap: Value<'_>,
+) -> Result<Vec<u8>> {
+    let (tokens, mailmap_sensitive) = parse_log_format(&format)?;
+    let decorate_full = decorate_full.is_not_nil();
+    let has_decorate = tokens
+        .iter()
+        .any(|token| matches!(token, LogToken::Decorate));
+    if has_decorate && !decorate_full {
+        return Err(log_err("log format uses %D without --decorate=full"));
+    }
+    if (use_mailmap.is_not_nil() || mailmap_sensitive) && has_mailmap(&repo.repo) {
+        return Err(log_err("mailmap is not supported by the log fast path"));
+    }
+    let max_count = match max_count {
+        Some(count) if count < 0 => return Err(log_err("negative log max-count")),
+        Some(count) => usize::try_from(count).map_err(|_| log_err("log max-count overflow"))?,
+        None => usize::MAX,
+    };
+    let spec = rev.as_deref().unwrap_or(b"HEAD");
+    let id = repo
+        .repo
+        .rev_parse_single(gix::bstr::BStr::new(spec))?
+        .detach();
+    let tip = repo
+        .repo
+        .find_object(id)?
+        .peel_to_kind(gix::objs::Kind::Commit)?
+        .id;
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decorations = if has_decorate {
+        Some(collect_decorations(&repo.repo)?)
+    } else {
+        None
+    };
+    let mut out = Vec::new();
+    if no_walk.is_not_nil() {
+        if max_count > 0 {
+            let commit = repo.repo.find_commit(tip)?;
+            format_commit(&commit, &tokens, decorations.as_ref(), &mut out)?;
+        }
+        return Ok(out);
+    }
+    if max_count == 0 {
+        return Ok(out);
+    }
+    let walk = build_walk(&repo.repo, tip, "newest-first", false)?;
+    for (count, info) in walk.enumerate() {
+        if count >= max_count {
+            break;
+        }
+        let info = info.map_err(|err| log_err(err.to_string()))?;
+        let commit = repo.repo.find_commit(info.id)?;
+        format_commit(&commit, &tokens, decorations.as_ref(), &mut out)?;
+    }
+    Ok(out)
 }

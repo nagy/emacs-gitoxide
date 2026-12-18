@@ -1,0 +1,460 @@
+;;; gitoxide-magit.el --- Use gitoxide for read-only Magit Git calls -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Daniel Nagy
+;;
+;; Author: Daniel Nagy <https://github.com/nagy>
+;; Maintainer: Daniel Nagy <danielnagy@posteo.de>
+;; URL: https://github.com/nagy/emacs-gitoxide
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;; This file is NOT part of GNU Emacs.
+;;
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU Affero General Public License as
+;; published by the Free Software Foundation, either version 3 of the
+;; License, or (at your option) any later version.
+;;
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU Affero General Public License for more details.
+;;
+;; You should have received a copy of the GNU Affero General Public License
+;; along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; An optional global minor mode that intercepts selected synchronous
+;; read-only Git calls made by Magit and serves them through the gitoxide
+;; dynamic module.  Unsupported calls and all failures fall back to the
+;; original `magit-process-git' implementation.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'gitoxide)
+
+(declare-function gitoxide-core-log "ext:gitoxide-core-module"
+                  (repo format rev max-count no-walk decorate-full use-mailmap))
+(declare-function gitoxide-core-short-id "ext:gitoxide-core-module" (repo spec))
+(declare-function gitoxide-repository-bare "gitoxide" (repository))
+(declare-function magit-process-git "magit-process"
+                  (destination &rest args))
+(declare-function magit-process-git-arguments "magit-git" (args &optional async))
+(declare-function magit--process-coding-system "magit-process" nil)
+
+(defgroup gitoxide-magit nil
+  "Use gitoxide for selected read-only Magit Git calls."
+  :group 'gitoxide
+  :prefix "gitoxide-magit-")
+
+(defcustom gitoxide-magit-debug nil
+  "Whether to report gitoxide dispatch errors before falling back."
+  :type 'boolean
+  :group 'gitoxide-magit)
+
+(defvar gitoxide-magit--repositories (make-hash-table :test 'equal)
+  "Cache of module repository handles keyed by directory.")
+
+(defconst gitoxide-magit--unsafe-environment-variables
+  '("GIT_DIR"
+    "GIT_WORK_TREE"
+    "GIT_COMMON_DIR"
+    "GIT_INDEX_FILE"
+    "GIT_OBJECT_DIRECTORY"
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+    "GIT_NAMESPACE"
+    "GIT_CEILING_DIRECTORIES"
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM"
+    "GIT_CONFIG"
+    "GIT_CONFIG_GLOBAL"
+    "GIT_CONFIG_SYSTEM"
+    "GIT_CONFIG_NOSYSTEM"
+    "GIT_CONFIG_COUNT"
+    "GIT_CONFIG_PARAMETERS"
+    "GIT_SHALLOW_FILE"
+    "GIT_REPLACE_REF_BASE"
+    "GIT_NO_REPLACE_OBJECTS")
+  "Environment variables that can change Git discovery or config.")
+
+(defvar gitoxide-magit-mode)
+
+(defconst gitoxide-magit--safe-config-overrides
+  '((core.preloadindex . "true")
+    (log.showsignature . "false")
+    (color.ui . "false")
+    (color.diff . "false")
+    (diff.noprefix . "false")
+    (i18n.logoutputencoding . "UTF-8"))
+  "Command-line config overrides known not to change read output.")
+
+(defun gitoxide-magit--known-overrides-p (overrides)
+  "Return non-nil when OVERRIDES are harmless known config values."
+  (cl-every
+   (lambda (override)
+     (if (string-match "\\`\\([^=]+\\)=\\(.*\\)\\'" override)
+         (let ((key (downcase (match-string 1 override)))
+               (value (match-string 2 override)))
+           (equal (cdr (assoc (intern key) gitoxide-magit--safe-config-overrides))
+                  value))
+       nil))
+   overrides))
+
+(defun gitoxide-magit--split-global-arguments (args)
+  "Split global ARGS into (COMMAND REST OVERRIDES), or nil."
+  (let ((rest args)
+        (overrides nil)
+        (ok t))
+    (while (and rest ok (string-prefix-p "-" (car rest)))
+      (pcase (car rest)
+        ((or "--no-pager" "--literal-pathspecs")
+         (setq rest (cdr rest)))
+        ("-c"
+         (let ((value (cadr rest)))
+           (if (and (stringp value) (string-match-p "=" value))
+               (setq overrides (cons value overrides)
+                     rest (cddr rest))
+             (setq ok nil))))
+        (_ (setq ok nil))))
+    (when (and ok rest)
+      (list (car rest) (cdr rest) (nreverse overrides)))))
+
+(defun gitoxide-magit--environment-entry-key (entry)
+  "Return ENTRY's environment variable name."
+  (if (string-match "\\`\\([^=]+\\)=" entry)
+      (match-string 1 entry)
+    entry))
+
+(defun gitoxide-magit--unsafe-environment-p ()
+  "Return non-nil when the process environment could change Git output."
+  (or (cl-some
+       (lambda (entry)
+         (let ((key (gitoxide-magit--environment-entry-key entry)))
+           (or (member key gitoxide-magit--unsafe-environment-variables)
+               (string-prefix-p "GIT_CONFIG_KEY_" key)
+               (string-prefix-p "GIT_CONFIG_VALUE_" key))))
+       process-environment)
+      (and (boundp 'magit-git-environment)
+           (cl-some
+            (lambda (entry)
+              (not (equal (gitoxide-magit--environment-entry-key entry)
+                          "INSIDE_EMACS")))
+            magit-git-environment))))
+
+(defun gitoxide-magit--repository ()
+  "Return a fresh `gitoxide-repository' for `default-directory'."
+  (let* ((directory (expand-file-name default-directory))
+         (handle (gethash directory gitoxide-magit--repositories)))
+    (unless handle
+      (setq handle (gitoxide-repository--handle
+                    (gitoxide-discover directory)))
+      (puthash directory handle gitoxide-magit--repositories))
+    (gitoxide--repository-from-handle handle)))
+
+(defun gitoxide-magit--ok (stdout)
+  "Return a successful module result with STDOUT."
+  (list :status 0 :stdout stdout :stderr ""))
+
+(defun gitoxide-magit--workdir ()
+  "Return the current repository's worktree path, or nil."
+  (gitoxide-repository-workdir (gitoxide-magit--repository)))
+
+(defun gitoxide-magit--cdup ()
+  "Return `rev-parse --show-cdup' output, or nil when unsupported."
+  (let* ((workdir (gitoxide-magit--workdir))
+         (root (and workdir (file-name-as-directory (file-truename workdir))))
+         (here (file-name-as-directory (file-truename default-directory))))
+    (when (and root here (string-prefix-p root here))
+      (let ((relative (substring here (length root))))
+        (concat
+         (mapconcat (lambda (_part) "../")
+                    (split-string relative "/" t)
+                    "")
+         "\n")))))
+
+(defun gitoxide-magit--rev-parse-spec (spec)
+  "Return `rev-parse' output for SPEC, or nil on failure."
+  (let ((repository (gitoxide-magit--repository)))
+    (concat (gitoxide-repository-rev-parse repository spec) "\n")))
+
+(defun gitoxide-magit--rev-parse-short (spec)
+  "Return `rev-parse --short' output for SPEC."
+  (concat
+   (gitoxide-core-short-id (gitoxide-repository--handle (gitoxide-magit--repository))
+                           spec)
+   "\n"))
+
+(defun gitoxide-magit--symbolic-ref-short-head ()
+  "Return `symbolic-ref --short HEAD' output, or nil on failure."
+  (let ((name (gitoxide-repository-head-name (gitoxide-magit--repository))))
+    (when (and (stringp name) (string-prefix-p "refs/heads/" name))
+      (concat (substring name (length "refs/heads/")) "\n"))))
+
+(defun gitoxide-magit--cat-file-type (spec)
+  "Return `cat-file -t' output for SPEC, or nil on failure."
+  (let* ((repository (gitoxide-magit--repository))
+         (oid (gitoxide-repository-rev-parse repository spec))
+         (kind (gitoxide-core-object-kind
+                (gitoxide-repository--handle repository) oid)))
+    (when kind (concat kind "\n"))))
+
+(defun gitoxide-magit--rev-list-parents (spec)
+  "Return `rev-list -1 --parents' output for SPEC."
+  (let* ((commit (gitoxide-repository-commit (gitoxide-magit--repository) spec))
+         (oid (gitoxide-commit-id commit))
+         (parents (gitoxide-commit-parent-ids commit)))
+    (concat (mapconcat #'identity (cons oid parents) " ") "\n")))
+
+(defun gitoxide-magit--for-each-ref-pattern-p (pattern)
+  "Return non-nil when PATTERN is a supported simple ref pattern."
+  (and (stringp pattern)
+       (string-prefix-p "refs/" pattern)
+       (not (seq-some (lambda (char) (memq char '(?* ?? ?\[ ?\\))) pattern))))
+
+(defun gitoxide-magit--for-each-ref-refname (pattern)
+  "Return `for-each-ref --format=%(refname)' output for PATTERN."
+  (let* ((prefix (concat pattern "/"))
+         (names
+          (sort
+           (seq-filter
+            (lambda (name)
+              (or (equal name pattern)
+                  (string-prefix-p prefix name)))
+            (mapcar #'gitoxide-ref-name
+                    (seq-into (gitoxide-repository-refs
+                               (gitoxide-magit--repository) "refs/")
+                              'list)))
+           #'string<)))
+    (if names
+        (concat (mapconcat #'identity names "\n") "\n")
+      "")))
+
+(defun gitoxide-magit--parse-log-args (args)
+  "Parse supported log ARGS, returning a plist or nil."
+  (let ((rest args)
+        (format nil)
+        (revision nil)
+        (max-count nil)
+        (no-walk nil)
+        (decorate-full nil)
+        (use-mailmap nil)
+        (ok t))
+    (while (and rest ok)
+      (let ((argument (car rest)))
+        (cond
+          ((equal argument "--")
+           (when (cdr rest) (setq ok nil))
+           (setq rest nil))
+          ((equal argument "--no-walk")
+           (setq no-walk t rest (cdr rest)))
+          ((equal argument "--decorate=full")
+           (setq decorate-full t rest (cdr rest)))
+          ((equal argument "--use-mailmap")
+           (setq use-mailmap t rest (cdr rest)))
+          ((equal argument "--no-prefix")
+           (setq rest (cdr rest)))
+          ((and (stringp argument) (string-prefix-p "--format=" argument))
+           (if format
+               (setq ok nil)
+             (setq format (substring argument (length "--format="))
+                   rest (cdr rest))))
+          ((equal argument "--format")
+           (if (or format (not (stringp (cadr rest))))
+               (setq ok nil)
+             (setq format (cadr rest) rest (cddr rest))))
+          ((and (stringp argument)
+                (string-match "\\`--max-count=\\([0-9]+\\)\\'" argument))
+           (setq max-count (string-to-number (match-string 1 argument))
+                 rest (cdr rest)))
+          ((equal argument "--max-count")
+           (if (not (and (stringp (cadr rest))
+                         (string-match-p "\\`[0-9]+\\'" (cadr rest))))
+               (setq ok nil)
+             (setq max-count (string-to-number (cadr rest))
+                   rest (cddr rest))))
+          ((and (stringp argument)
+                (string-match "\\`-n\\([0-9]+\\)\\'" argument))
+           (setq max-count (string-to-number (match-string 1 argument))
+                 rest (cdr rest)))
+          ((equal argument "-n")
+           (if (not (and (stringp (cadr rest))
+                         (string-match-p "\\`[0-9]+\\'" (cadr rest))))
+               (setq ok nil)
+             (setq max-count (string-to-number (cadr rest))
+                   rest (cddr rest))))
+          ((and (stringp argument) (string-prefix-p "-" argument))
+           (setq ok nil))
+          ((stringp argument)
+           (if revision
+               (setq ok nil)
+             (setq revision argument
+                   rest (cdr rest))))
+          (t (setq ok nil)))))
+    (when (and ok format)
+      (list :format format
+            :revision revision
+            :max-count max-count
+            :no-walk no-walk
+            :decorate-full decorate-full
+            :use-mailmap use-mailmap))))
+
+(defun gitoxide-magit--log (args)
+  "Return log output for ARGS, or nil when unsupported."
+  (when-let* ((parsed (gitoxide-magit--parse-log-args args))
+              (repository (gitoxide-magit--repository)))
+    (gitoxide-core-log
+     (gitoxide-repository--handle repository)
+     (plist-get parsed :format)
+     (plist-get parsed :revision)
+     (plist-get parsed :max-count)
+     (plist-get parsed :no-walk)
+     (plist-get parsed :decorate-full)
+     (plist-get parsed :use-mailmap))))
+
+(defun gitoxide-magit--match (effective-args)
+  "Return a handler for EFFECTIVE-ARGS, or nil to fall back."
+  (when-let* ((split (gitoxide-magit--split-global-arguments effective-args))
+              (command (car split))
+              (rest (cadr split)))
+    (when (gitoxide-magit--known-overrides-p (caddr split))
+      (pcase (cons command rest)
+        (`("log" . ,log-args)
+       (lambda ()
+         (when-let* ((output (gitoxide-magit--log log-args)))
+           (gitoxide-magit--ok output))))
+      ('("rev-parse" "--show-toplevel")
+       (lambda ()
+         (when-let* ((workdir (gitoxide-magit--workdir)))
+           (gitoxide-magit--ok (concat workdir "\n")))))
+      ('("rev-parse" "--show-cdup")
+       (lambda ()
+         (when-let* ((cdup (gitoxide-magit--cdup)))
+           (gitoxide-magit--ok cdup))))
+      ('("rev-parse" "--is-bare-repository")
+       (lambda ()
+         (gitoxide-magit--ok
+          (if (gitoxide-repository-bare (gitoxide-magit--repository))
+              "true\n"
+            "false\n"))))
+      (`("rev-parse" "--short" ,spec)
+       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
+         (lambda () (gitoxide-magit--ok (gitoxide-magit--rev-parse-short spec)))))
+      (`("rev-parse" "--verify" ,spec)
+       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
+         (lambda () (gitoxide-magit--ok (gitoxide-magit--rev-parse-spec spec)))))
+      (`("rev-parse" ,spec)
+       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
+         (lambda () (gitoxide-magit--ok (gitoxide-magit--rev-parse-spec spec)))))
+      ('("symbolic-ref" "--short" "HEAD")
+       (lambda ()
+         (when-let* ((output (gitoxide-magit--symbolic-ref-short-head)))
+           (gitoxide-magit--ok output))))
+      (`("cat-file" "-t" ,spec)
+       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
+         (lambda () (gitoxide-magit--ok (gitoxide-magit--cat-file-type spec)))))
+      (`("rev-list" "-1" "--parents" ,spec)
+       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
+         (lambda ()
+           (unless (gitoxide-repository-shallow (gitoxide-magit--repository))
+             (gitoxide-magit--ok (gitoxide-magit--rev-list-parents spec))))))
+      (`("for-each-ref" "--format=%(refname)" ,pattern)
+       (when (gitoxide-magit--for-each-ref-pattern-p pattern)
+         (lambda ()
+           (gitoxide-magit--ok
+            (gitoxide-magit--for-each-ref-refname pattern)))))
+      (_ nil)))))
+
+(defun gitoxide-magit--supported-destination-p (destination)
+  "Return non-nil when DESTINATION is supported by the adapter."
+  (or (null destination)
+      (eq destination t)
+      (and (consp destination)
+           (null (cddr destination))
+           (eq (car destination) t)
+           (let ((stderr (cadr destination)))
+             (or (null stderr) (stringp stderr))))))
+
+(defun gitoxide-magit--insert-output (output)
+  "Insert module OUTPUT into the current buffer as process output."
+  (insert (decode-coding-string
+           output
+           (car (magit--process-coding-system)))))
+
+(defun gitoxide-magit--write-output (destination stdout)
+  "Write to DESTINATION STDOUT.  Return non-nil on success."
+  (cond
+   ((null destination) t)
+   ((eq destination t)
+    (gitoxide-magit--insert-output stdout)
+    t)
+   ((and (consp destination) (eq (car destination) t))
+    (gitoxide-magit--insert-output stdout)
+    (when-let* ((stderr-file (cadr destination)))
+      (let ((coding-system-for-write 'no-conversion))
+        (write-region "" nil stderr-file nil 'quiet)))
+    t)
+   (t nil)))
+
+(defun gitoxide-magit--usable-p ()
+  "Return non-nil when the interceptor can run for this call."
+  (and gitoxide-magit-mode
+       (not (file-remote-p default-directory))
+       (not (gitoxide-magit--unsafe-environment-p))
+       (featurep 'gitoxide-core-module)
+       (fboundp 'gitoxide-core-log)
+       (fboundp 'magit-process-git-arguments)))
+
+(defun gitoxide-magit--around-process-git (function destination &rest args)
+  "Intercept read-only Magit Git calls around FUNCTION.
+DESTINATION and ARGS are those of `magit-process-git'.  Fall back to
+FUNCTION whenever the call is unsupported or the module fails."
+  (if (not (and (gitoxide-magit--usable-p)
+                (gitoxide-magit--supported-destination-p destination)))
+      (apply function destination args)
+    (let* ((effective
+            (condition-case nil
+                (magit-process-git-arguments args)
+              (error nil)))
+           (handler (and effective (gitoxide-magit--match effective))))
+      (if (not handler)
+          (apply function destination args)
+        (let ((result
+               (condition-case error
+                   (funcall handler)
+                 (error
+                  (when gitoxide-magit-debug
+                    (message "gitoxide-magit fallback: %S" error))
+                  nil))))
+          (if (not result)
+              (apply function destination args)
+            (let ((status (plist-get result :status))
+                  (stdout (or (plist-get result :stdout) ""))
+                  (stderr (or (plist-get result :stderr) "")))
+              (if (or (not (integerp status))
+                      (not (zerop status))
+                      (not (string-empty-p stderr)))
+                  (apply function destination args)
+                (if (gitoxide-magit--write-output destination stdout)
+                    status
+                  (apply function destination args))))))))))
+
+;;;###autoload
+(define-minor-mode gitoxide-magit-mode
+  "Use gitoxide for selected read-only Magit Git calls.
+When enabled, supported synchronous read-only calls to
+`magit-process-git' are served by the gitoxide module.  Everything
+else falls back to Magit's normal Git subprocess."
+  :global t
+  :group 'gitoxide-magit
+  (if gitoxide-magit-mode
+      (progn
+        (require 'magit-process)
+        (advice-add 'magit-process-git :around
+                    #'gitoxide-magit--around-process-git)
+        (clrhash gitoxide-magit--repositories))
+    (advice-remove 'magit-process-git
+                   #'gitoxide-magit--around-process-git)
+    (clrhash gitoxide-magit--repositories)))
+
+(provide 'gitoxide-magit)
+;;; gitoxide-magit.el ends here

@@ -4,7 +4,8 @@
 
 Read-only Emacs bindings for [[https://github.com/GitoxideLabs/gitoxide][gitoxide]].
 The dynamic module is written in Rust with [[https://github.com/ubolonton/emacs-module-rs][emacs-module-rs]] and ~gix~.
-It ships two Elisp files: ~gitoxide-core.el~ holds the raw module bindings, and ~gitoxide.el~ wraps them in ~cl-defstruct~ types with ~map.el~ and ~seq.el~ methods.
+It ships two core Elisp files: ~gitoxide-core.el~ holds the raw module bindings, and ~gitoxide.el~ wraps them in ~cl-defstruct~ types with ~map.el~ and ~seq.el~ methods.
+An optional ~gitoxide-magit.el~ adapter serves selected read-only Magit calls through the same module.
 
 * Usage
 
@@ -17,6 +18,20 @@ It ships two Elisp files: ~gitoxide-core.el~ holds the raw module bindings, and 
   (map-elt tree "README.org")
   (mapcar #'gitoxide-commit-id
           (seq-take (gitoxide-repository-log repo) 10)))
+#+end_src
+
+* Magit integration
+
+~gitoxide-magit-mode~ is an optional global minor mode that advises
+~magit-process-git~ with an ~:around~ advice.  It serves a strict whitelist of
+read-only shapes (~rev-parse~, ~symbolic-ref~, ~cat-file~, ~rev-list~,
+~for-each-ref~ and supported ~log~ formats) and falls back to Magit's
+external Git process for everything else, including failures, local-only
+directories, unsupported options and mailmap repositories.
+
+#+begin_src elisp
+(require 'gitoxide-magit)
+(gitoxide-magit-mode 1)
 #+end_src
 
 * Records and collections

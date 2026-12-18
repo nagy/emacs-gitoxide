@@ -1,0 +1,259 @@
+;;; gitoxide-magit-test.el --- Tests for the Magit gitoxide adapter -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Daniel Nagy
+;;
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;;; Commentary:
+
+;; ERT tests for the optional Magit adapter: matcher, handlers, fallback
+;; and mode toggle.  Magit itself is stubbed when unavailable so the
+;; package test suite does not depend on Magit.
+
+;;; Code:
+
+(require 'ert)
+(require 'gitoxide-magit)
+(require 'gitoxide-test-helper)
+
+(unless (require 'magit-process nil t)
+  (unless (fboundp 'magit-process-git)
+    (fset 'magit-process-git
+          (lambda (destination &rest args)
+            (list :external destination args))))
+  (unless (fboundp 'magit-process-git-arguments)
+    (fset 'magit-process-git-arguments
+          (lambda (args &optional _async)
+            (flatten-tree args))))
+  (unless (fboundp 'magit--process-coding-system)
+    (fset 'magit--process-coding-system
+          (lambda ()
+            '(utf-8-unix . utf-8-unix))))
+  (provide 'magit-process))
+
+(defun gitoxide-magit-test--invoke (args)
+  "Return module output plist for ARGS, or nil when unmatched."
+  (let ((handler (gitoxide-magit--match args)))
+    (when handler
+      (funcall handler))))
+
+(defun gitoxide-magit-test--git-bytes (directory &rest args)
+  "Run git in DIRECTORY with ARGS and return unibyte stdout."
+  (let ((default-directory directory)
+        (process-environment
+         (append
+          (list "GIT_CONFIG_GLOBAL=/dev/null"
+                "GIT_CONFIG_NOSYSTEM=1"
+                "GIT_TERMINAL_PROMPT=0")
+          process-environment)))
+    (with-temp-buffer
+      (let ((status (apply #'call-process "git" nil t nil args)))
+        (should (zerop status))
+        (buffer-substring-no-properties (point-min) (point-max))))))
+
+(ert-deftest gitoxide-magit-test-match-and-handlers ()
+  "Match supported read-only shapes and compare output with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (head (plist-get fixture :head))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false"
+                      "-c" "color.diff=false"
+                      "-c" "diff.noPrefix=false")))
+      (clrhash gitoxide-magit--repositories)
+      (let ((result (gitoxide-magit-test--invoke
+                     '("--no-pager" "rev-parse" "HEAD"))))
+        (should result)
+        (should (equal (plist-get result :stdout) (concat head "\n"))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("rev-parse" "--show-toplevel")))))
+        (should result)
+        (should (equal (plist-get result :stdout)
+                       (gitoxide-magit-test--git-bytes
+                        dir "rev-parse" "--show-toplevel"))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("rev-parse" "--show-cdup")))))
+        (should result)
+        (should (equal (plist-get result :stdout) "\n")))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("rev-parse" "--is-bare-repository")))))
+        (should result)
+        (should (equal (plist-get result :stdout) "false\n")))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("rev-parse" "--short" "HEAD")))))
+        (should result)
+        (should (equal (plist-get result :stdout)
+                       (gitoxide-magit-test--git-bytes
+                        dir "rev-parse" "--short" "HEAD"))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals (list "rev-parse" "--verify" "HEAD")))))
+        (should result)
+        (should (equal (plist-get result :stdout) (concat head "\n"))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("rev-parse" "HEAD^{commit}")))))
+        (should result)
+        (should (equal (plist-get result :stdout) (concat head "\n"))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("symbolic-ref" "--short" "HEAD")))))
+        (should result)
+        (should (equal (plist-get result :stdout) "main\n")))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("cat-file" "-t" "HEAD")))))
+        (should result)
+        (should (equal (plist-get result :stdout) "commit\n")))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("rev-list" "-1" "--parents" "HEAD")))))
+        (should result)
+        (should (equal (plist-get result :stdout)
+                       (gitoxide-magit-test--git-bytes
+                        dir "rev-list" "-1" "--parents" "HEAD"))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals
+                             '("for-each-ref"
+                               "--format=%(refname)"
+                               "refs/tags")))))
+        (should result)
+        (should (equal (plist-get result :stdout)
+                       (gitoxide-magit-test--git-bytes
+                        dir "for-each-ref" "--format=%(refname)"
+                        "refs/tags"))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals
+                             '("for-each-ref"
+                               "--format=%(refname)"
+                               "refs/tags/v")))))
+        (should result)
+        (should (equal (plist-get result :stdout) "")))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals
+                           '("for-each-ref"
+                             "--format=%(refname)"
+                             "--sort=refname"))))
+      (gitoxide-test--git dir "checkout" "-q" "-b" "other")
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("symbolic-ref" "--short" "HEAD")))))
+        (should result)
+        (should (equal (plist-get result :stdout) "other\n"))))))
+
+(ert-deftest gitoxide-magit-test-log-shapes ()
+  "Compare supported log format shapes byte-for-byte with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (head (plist-get fixture :head))
+           (default-directory dir)
+           (globals '("--no-pager"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false"
+                      "-c" "color.diff=false"
+                      "-c" "diff.noPrefix=false"))
+           (status-format
+            "%h%x0c%D%x0c%x0c%aN%x0c%at%x0c%x0c%s"))
+      (clrhash gitoxide-magit--repositories)
+      (let ((args `("log" ,(concat "--format=" status-format)
+                    "--decorate=full" "-n10" "--use-mailmap"
+                    "--no-prefix" "--")))
+        (let ((result (gitoxide-magit-test--invoke (append globals args))))
+          (should result)
+          (should (equal (plist-get result :stdout)
+                         (gitoxide-magit-test--git-bytes
+                          dir "log" (concat "--format=" status-format)
+                          "--decorate=full" "-n10" "--use-mailmap"
+                          "--no-prefix" "--")))))
+      (let ((format "%h %s"))
+        (let ((result (gitoxide-magit-test--invoke
+                       (append globals
+                               (list "log" (concat "--format=" format)
+                                     "--max-count=2" "--use-mailmap"
+                                     "--no-prefix" "HEAD" "--")))))
+          (should result)
+          (should (equal (plist-get result :stdout)
+                         (gitoxide-magit-test--git-bytes
+                          dir "log" (concat "--format=" format)
+                          "--max-count=2" "--use-mailmap"
+                          "--no-prefix" "HEAD" "--")))))
+      (let ((format "Author:     %aN <%aE>\nAuthorDate: %ad\nCommit:     %cN <%cE>\nCommitDate: %cd\n"))
+        (let ((result (gitoxide-magit-test--invoke
+                       (append globals
+                               (list "log" "--no-walk"
+                                     (concat "--format=" format)
+                                     (concat head "^{commit}") "--")))))
+          (should result)
+          (should (equal (plist-get result :stdout)
+                         (gitoxide-magit-test--git-bytes
+                          dir "log" "--no-walk"
+                          (concat "--format=" format)
+                          (concat head "^{commit}") "--")))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals
+                             (list "log" "--no-walk" "--format=%B"
+                                   (concat head "^{commit}") "--")))))
+        (should result)
+        (should (equal (plist-get result :stdout)
+                       (gitoxide-magit-test--git-bytes
+                        dir "log" "--no-walk" "--format=%B"
+                        (concat head "^{commit}") "--"))))
+      (let ((result (gitoxide-magit-test--invoke
+                     (append globals '("log" "--format=" "--")))))
+        (should result)
+        (should (equal (plist-get result :stdout) "")))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("log" "--graph" "--format=%h"))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("log" "--format=%s" "--" "a.txt"))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("status" "--porcelain")))))))
+
+(ert-deftest gitoxide-magit-test-fallback-and-mode ()
+  "Check unsupported calls fall back and the mode toggles advice."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (fallback (lambda (&rest args) (list :fallback args)))
+           (workdir (gitoxide-magit-test--git-bytes
+                     dir "rev-parse" "--show-toplevel")))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-mode 1)
+      (unwind-protect
+          (progn
+            (should (advice-member-p #'gitoxide-magit--around-process-git
+                                     'magit-process-git))
+            (should (equal (gitoxide-magit--around-process-git
+                            fallback nil "log" "--graph" "--format=%h")
+                           '(:fallback (nil "log" "--graph" "--format=%h"))))
+            (should (equal (gitoxide-magit--around-process-git
+                            fallback '(:file "out") "rev-parse" "HEAD")
+                           '(:fallback ((:file "out") "rev-parse" "HEAD"))))
+            (with-temp-buffer
+              (should (zerop (gitoxide-magit--around-process-git
+                              fallback t "rev-parse" "--show-toplevel")))
+              (should (equal (buffer-string) workdir)))
+            (let ((stderr-file (make-temp-file "gitoxide-magit-stderr-")))
+              (delete-file stderr-file)
+              (with-temp-buffer
+                (should (zerop (gitoxide-magit--around-process-git
+                                fallback (list t stderr-file)
+                                "rev-parse" "--show-toplevel")))
+                (should (equal (buffer-string) workdir)))
+              (should (file-exists-p stderr-file))
+              (delete-file stderr-file))
+            (let ((process-environment
+                   (cons "GIT_DIR=/tmp/not-a-git-dir" process-environment)))
+              (should-not (gitoxide-magit--usable-p))
+              (should (equal (gitoxide-magit--around-process-git
+                              fallback nil "rev-parse" "HEAD")
+                             '(:fallback (nil "rev-parse" "HEAD")))))
+            (write-region "Proper <proper@example.com> Test <test@example.com>\n"
+                          nil (expand-file-name ".mailmap" dir) nil 'quiet)
+            (should (equal (gitoxide-magit--around-process-git
+                            fallback nil "log" "--format=%aN" "HEAD" "--")
+                           '(:fallback (nil "log" "--format=%aN" "HEAD" "--")))))
+        (gitoxide-magit-mode -1))
+      (should-not (advice-member-p #'gitoxide-magit--around-process-git
+                                   'magit-process-git)))))
+
+(provide 'gitoxide-magit-test)
+;;; gitoxide-magit-test.el ends here
