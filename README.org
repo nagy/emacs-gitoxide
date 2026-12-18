@@ -1,0 +1,78 @@
+#+title:   emacs-gitoxide
+#+author:  Daniel Nagy
+#+options: toc:2
+
+Read-only Emacs bindings for [[https://github.com/GitoxideLabs/gitoxide][gitoxide]].
+The dynamic module is written in Rust with [[https://github.com/ubolonton/emacs-module-rs][emacs-module-rs]] and ~gix~.
+It ships two Elisp files: ~gitoxide-core.el~ holds the raw module bindings, and ~gitoxide.el~ wraps them in ~cl-defstruct~ types with ~map.el~ and ~seq.el~ methods.
+
+* Usage
+
+#+begin_src elisp
+(require 'gitoxide)
+(let* ((repo (gitoxide-open "."))
+       (commit (gitoxide-repository-head-commit repo))
+       (tree (gitoxide-commit-tree commit)))
+  (map-elt commit 'message)
+  (map-elt tree "README.org")
+  (mapcar #'gitoxide-commit-id
+          (seq-take (gitoxide-repository-log repo) 10)))
+#+end_src
+
+* Records and collections
+
+Record structs wrap opaque module handles.
+Their public slots are resolved from Rust on demand and cached in the struct.
+~gitoxide-blob-size~ reads the object header and never loads the blob for a size query; ~gitoxide-blob-bytes~ loads the content.
+
+Record structs implement ~map.el~ over their public slots:
+
+| Struct                | Map keys                                                                                       |
+|-----------------------+------------------------------------------------------------------------------------------------|
+| ~gitoxide-repository~ | ~git-dir~, ~workdir~, ~bare~, ~shallow~, ~state~, ~head-name~, ~head-id~, ~detached~, ~unborn~ |
+| ~gitoxide-commit~     | ~id~, ~tree-id~, ~parent-ids~, ~author~, ~committer~, ~message~, ~encoding~                    |
+| ~gitoxide-tree-entry~ | ~name~, ~mode~, ~kind~, ~id~                                                                   |
+| ~gitoxide-signature~  | ~name~, ~email~, ~time~, ~offset~                                                              |
+| ~gitoxide-ref~        | ~name~, ~id~, ~symbolic-target~                                                                |
+| ~gitoxide-blob~       | ~id~, ~size~                                                                                   |
+| ~gitoxide-tag~        | ~id~, ~name~, ~target-id~, ~target-kind~, ~tagger~, ~message~                                  |
+
+~gitoxide-tree~ is both a map from entry names to ~gitoxide-tree-entry~ objects and a sequence of its entries.
+~gitoxide-refs~ and ~gitoxide-revwalk~ are sequences.
+~gitoxide-revwalk~ advances lazily from the module's traversal cursor; ~seq-copy~ returns a fresh walk.
+~seq-take~, ~seq-drop~, ~seq-subseq~, ~seq-take-while~, ~seq-drop-while~, ~seq-reverse~, ~seq-sort~ and ~seq-remove-at-position~ return lists for the collection types.
+
+~map-put!~ and ~setf~ change only the Lisp-side slot of a record and never the Git repository.
+Writing to a ~gitoxide-tree~ signals ~user-error~; ~map-delete~ signals ~user-error~ on every record and tree map.
+
+* Revision and revwalk behaviour
+
+~gitoxide-repository-commit~, ~gitoxide-repository-tree~, ~gitoxide-repository-blob~ and ~gitoxide-repository-log~ peel the resolved object to the requested kind.
+So ~"HEAD"~ works for a tree, ~"v1"~ works for a commit or log, and a lightweight tag works for a commit or log.
+~gitoxide-repository-tag~ accepts annotated tags only and signals ~user-error~ for a lightweight tag.
+
+~:sort 'breadth-first~ and ~:sort 'newest-first~ walk lazily.
+~:sort 'oldest-first~ is eager by design: it materializes the walk and sorts the commits oldest first by commit time.
+~:sort 'newest-first~ with ~:first-parent~ is also eager, so the first-parent chain is sorted newest first even when commit times are not monotonic.
+~:first-parent~ limits the traversal to first parents.
+
+* Git byte strings
+
+Git paths, ref names, tree entry names, signatures, messages and encoding names cross the FFI as unibyte strings, so non-UTF-8 bytes survive unchanged and tree lookups use the same bytes reported by the entry.
+Object ids and object-kind names are ordinary ASCII strings.
+Decode a message or name explicitly when you need text.
+
+* Module
+
+The dynamic module is built by the flake:
+
+#+begin_src sh
+nix build .#gitoxide-module
+#+end_src
+
+The installed Elisp package pins that store path in ~gitoxide-core-module-file~.
+For a checkout, set ~GITOXIDE_MODULE_FILE~ or point ~gitoxide-core-module-file~ at a locally built ~libgitoxide_module.so~.
+
+* License
+
+[[https://www.gnu.org/licenses/agpl-3.0.html][AGPL-3.0-or-later]].

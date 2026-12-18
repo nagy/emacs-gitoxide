@@ -1,0 +1,287 @@
+;;; gitoxide-test.el --- Tests for gitoxide structs, map.el and seq.el -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Daniel Nagy
+;;
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;;; Commentary:
+
+;; ERT tests for the `gitoxide' package: record maps, tree/ref/revwalk
+;; sequences, object lookup and mutation of Lisp-side slots.
+
+;;; Code:
+
+(require 'ert)
+(require 'gitoxide)
+(require 'gitoxide-test-helper)
+
+(declare-function gitoxide-core-revwalk-cached-length "ext:gitoxide-core-module" (revwalk))
+
+(ert-deftest gitoxide-test-repository-map-and-seq ()
+  "Exercise repository map methods, refs sequence and repository lookups."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (repo (gitoxide-open dir))
+           (head (plist-get fixture :head)))
+      (should (gitoxide-repository-p repo))
+      (should (mapp repo))
+      (should (equal (map-elt repo 'git-dir) (gitoxide-repository-git-dir repo)))
+      (should (equal (map-elt repo 'head-id) head))
+      (should (equal (map-elt repo 'missing 'fallback) 'fallback))
+      (should (member 'bare (map-keys repo)))
+      (should (member 'head-name (map-keys repo)))
+      (should-not (member 'handle (map-keys repo)))
+      (should (equal (map-length repo) 9))
+      (let ((copy (map-copy repo)))
+        (should-not (eq copy repo))
+        (map-put! copy 'bare t)
+        (should (eq (map-elt copy 'bare) t))
+        (should (eq (map-elt repo 'bare) nil)))
+      (let ((refs (gitoxide-repository-refs repo)))
+        (should (gitoxide-refs-p refs))
+        (should (seqp refs))
+        (should (= (seq-length refs) 4))
+        (should (= (seq-length (gitoxide-repository-refs repo "refs/tags")) 2))
+        (should (seq-empty-p (gitoxide-repository-refs repo "refs/nope")))
+        (should (equal (sort (seq-map #'gitoxide-ref-name refs) #'string<)
+                       '("refs/heads/feature"
+                         "refs/heads/main"
+                         "refs/tags/light"
+                         "refs/tags/v1")))
+        (should (equal (seq-map #'gitoxide-ref-name (seq-take refs 1))
+                       (list (gitoxide-ref-name (seq-elt refs 0)))))
+        (should (= (length (seq-filter
+                            (lambda (ref)
+                              (string-prefix-p "refs/tags" (gitoxide-ref-name ref)))
+                            refs))
+                   2))
+        (should (= (length (seq-into refs 'vector)) 4))
+        (should (= (length (seq-reverse refs)) 4))
+        (should (= (length (seq-remove-at-position refs 0)) 3))
+        (should (= (length (seq-sort
+                          (lambda (a b)
+                            (string< (gitoxide-ref-name a)
+                                     (gitoxide-ref-name b)))
+                          refs))
+                   4))
+        (should-not (eq (seq-copy refs) refs))
+        (should-not (seq-elt refs -1)))
+      (should (equal (gitoxide-repository-rev-parse repo "HEAD") head))
+      (should (equal (gitoxide-commit-id (gitoxide-repository-head-commit repo))
+                     (gitoxide-commit-id (gitoxide-repository-commit repo "HEAD"))))
+      (should (gitoxide-commit-p (gitoxide-repository-object repo head))))))
+
+(ert-deftest gitoxide-test-commit-tree-and-blob ()
+  "Exercise commit, tree, tree-entry and blob maps and sequences."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (repo (gitoxide-open dir))
+           (head (plist-get fixture :head))
+           (commit (gitoxide-repository-head-commit repo))
+           (tree (gitoxide-commit-tree commit)))
+      (should (gitoxide-commit-p commit))
+      (should (mapp commit))
+      (should (equal (map-elt commit 'id) head))
+      (should (equal (map-elt commit 'message) "third\n"))
+      (should (equal (map-elt commit 'parent-ids)
+                     (list (nth 1 (plist-get fixture :commits)))))
+      (should (equal (map-elt (map-elt commit 'author) 'name) "Test User"))
+      (should (equal (map-elt (map-elt commit 'committer) 'email)
+                     "test@example.com"))
+      (should (= (map-elt (map-elt commit 'author) 'time) 1700000200))
+      (should (equal (map-length commit) 7))
+      (should (equal (map-values (map-copy commit))
+                     (list head
+                           (gitoxide-commit-tree-id commit)
+                           (gitoxide-commit-parent-ids commit)
+                           (gitoxide-commit-author commit)
+                           (gitoxide-commit-committer commit)
+                           "third\n"
+                           nil)))
+      (let ((copy (map-copy commit)))
+        (map-put! copy 'message "changed")
+        (should (equal (gitoxide-commit-message copy) "changed"))
+        (should (equal (gitoxide-commit-message commit) "third\n")))
+      (should (= (length (gitoxide-commit-parents commit)) 1))
+      (should (gitoxide-tree-p tree))
+      (should (mapp tree))
+      (should (seqp tree))
+      (should (= (seq-length tree) 4))
+      (should (= (map-length tree) 4))
+      (should (equal (sort (map-keys tree) #'string<)
+                     '("alpha.txt" "dir" "gamma.txt" "run.sh")))
+      (let ((alpha (map-elt tree "alpha.txt")))
+        (should (gitoxide-tree-entry-p alpha))
+        (should (mapp alpha))
+        (should (equal (map-elt alpha 'name) "alpha.txt"))
+        (should (equal (map-elt alpha 'kind) "blob"))
+        (should (= (map-elt alpha 'mode) #o100644))
+        (should (stringp (map-elt alpha 'id)))
+        (should-not (map-elt tree "missing.txt"))
+        (should (eq (map-elt tree "missing.txt" 'absent) 'absent))
+        (let ((blob (gitoxide-tree-entry-object alpha)))
+          (should (gitoxide-blob-p blob))
+          (should (mapp blob))
+          (should (= (map-elt blob 'size) 10))
+          (should (equal (gitoxide-blob-bytes blob) "alpha two\n"))
+          (should (equal (gitoxide-blob-string blob) "alpha two\n"))
+          (let ((copy (map-copy blob)))
+            (map-put! copy 'size 0)
+            (should (= (gitoxide-blob-size copy) 0))
+            (should (= (gitoxide-blob-size blob) 10)))))
+      (let ((directory (map-elt tree "dir")))
+        (should (equal (gitoxide-tree-entry-kind directory) "tree"))
+        (let* ((subtree (gitoxide-tree-entry-object directory))
+               (beta (map-elt subtree "beta.txt")))
+          (should (equal (gitoxide-blob-string (gitoxide-tree-entry-object beta))
+                         "beta three\n"))))
+      (should (equal (gitoxide-tree-entry-kind (map-elt tree "run.sh"))
+                     "executable"))
+      (should (equal (mapcar #'gitoxide-tree-entry-name (seq-into tree 'list))
+                     (map-keys tree)))
+      (should (= (length (seq-take tree 2)) 2))
+      (should (= (length (seq-drop tree 2)) 2))
+      (should (= (length (seq-reverse tree)) 4))
+      (should (= (length (seq-take-while
+                         (lambda (entry)
+                           (equal (gitoxide-tree-entry-name entry) "alpha.txt"))
+                         tree))
+                 1))
+      (should-error (map-put! tree "alpha.txt" nil) :type 'user-error)
+      (should-error (map-delete tree "alpha.txt") :type 'user-error)
+      (should-error (map-delete commit 'message) :type 'user-error))))
+
+(ert-deftest gitoxide-test-signature-ref-tag-and-revwalk ()
+  "Exercise signatures, refs, tags and revwalk sequences."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (repo (gitoxide-open dir))
+           (head (plist-get fixture :head))
+           (commits (plist-get fixture :commits))
+           (walk (gitoxide-repository-log repo)))
+      (should (gitoxide-revwalk-p walk))
+      (should (seqp walk))
+      (should-not (seq-empty-p walk))
+      (should (equal (mapcar #'gitoxide-commit-id (seq-take walk 2))
+                     (list head (nth 1 commits))))
+      (should (= (seq-length walk) 3))
+      (should (equal (mapcar #'gitoxide-commit-id (seq-into walk 'list))
+                     (list head (nth 1 commits) (nth 0 commits))))
+      (should (equal (mapcar #'gitoxide-commit-id
+                             (seq-into (seq-copy walk) 'list))
+                     (list head (nth 1 commits) (nth 0 commits))))
+      (should (equal (gitoxide-commit-id (seq-elt walk 1)) (nth 1 commits)))
+      (should-not (seq-elt walk 99))
+      (let ((oldest (gitoxide-repository-log
+                     repo "HEAD" :sort 'oldest-first :first-parent t)))
+        (should-not (seq-empty-p oldest))
+        (should (equal (gitoxide-commit-id (seq-elt oldest 0))
+                       (nth 0 commits))))
+      (let ((ref (seq-find (lambda (item)
+                             (equal (gitoxide-ref-name item) "refs/heads/main"))
+                           (gitoxide-repository-refs repo))))
+        (should (mapp ref))
+        (should (equal (map-elt ref 'name) "refs/heads/main"))
+        (should (equal (map-elt ref 'id) head))
+        (should-not (map-elt ref 'symbolic-target)))
+      (let ((tag (gitoxide-repository-tag repo "v1")))
+        (should (gitoxide-tag-p tag))
+        (should (mapp tag))
+        (should (equal (map-elt tag 'name) "v1"))
+        (should (equal (map-elt tag 'target-kind) "commit"))
+        (should (equal (map-elt tag 'target-id) (nth 1 commits)))
+        (should (equal (map-elt (map-elt tag 'tagger) 'name) "Test User"))
+        (should (equal (map-elt tag 'message) "release v1\n"))
+        (should (equal (gitoxide-commit-id (gitoxide-tag-object tag))
+                       (nth 1 commits))))
+      (should-error (gitoxide-repository-commit repo "no-such-revision")))))
+
+(ert-deftest gitoxide-test-peeling-and-tag-errors ()
+  "Resolve common revision specs and reject lightweight tags."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (repo (gitoxide-open dir))
+           (commits (plist-get fixture :commits))
+           (head (gitoxide-repository-head-commit repo))
+           (tree (gitoxide-repository-tree repo "HEAD")))
+      (should (equal (gitoxide-tree-id tree)
+                     (gitoxide-commit-tree-id head)))
+      (should (equal (gitoxide-commit-id
+                      (gitoxide-repository-commit repo "v1"))
+                     (nth 1 commits)))
+      (should (= (seq-length (gitoxide-repository-log repo "v1")) 2))
+      (should (= (seq-length (gitoxide-repository-log repo "light")) 1))
+      (should (equal (gitoxide-tag-name (gitoxide-repository-tag repo "v1"))
+                     "v1"))
+      (should-error (gitoxide-repository-tag repo "light") :type 'user-error)
+      (should-error (gitoxide-repository-commit repo "no-such-revision")))))
+
+(ert-deftest gitoxide-test-merge-revwalk ()
+  "Walk all parents, first parents and eager oldest-first order."
+  (gitoxide-test-with-repo fixture
+    (let* ((info (gitoxide-test--add-merge fixture))
+           (merge (plist-get info :merge))
+           (feature (plist-get info :feature))
+           (first-parent (plist-get info :first-parent))
+           (commits (plist-get fixture :commits))
+           (repo (gitoxide-open (plist-get fixture :dir)))
+           (all (gitoxide-repository-log repo))
+           (first (gitoxide-repository-log repo "HEAD" :first-parent t))
+           (newest-first-parent (gitoxide-repository-log
+                                 repo "HEAD" :sort 'newest-first
+                                 :first-parent t))
+           (oldest (gitoxide-repository-log repo "HEAD"
+                                            :sort 'oldest-first)))
+      (should (= (seq-length all) 5))
+      (should (= (seq-length first) 4))
+      (should (equal (gitoxide-commit-id (seq-elt first 0)) merge))
+      (should (equal (gitoxide-commit-id (seq-elt first 1)) first-parent))
+      (should-not (seq-find (lambda (commit)
+                              (equal (gitoxide-commit-id commit) feature))
+                            first))
+      (should (= (seq-length newest-first-parent) 4))
+      (should (equal (gitoxide-commit-id (seq-elt newest-first-parent 0))
+                     merge))
+      (should (equal (gitoxide-commit-id (seq-elt oldest 0))
+                     (nth 0 commits)))
+      (should (equal (gitoxide-commit-id (seq-elt oldest 4)) merge)))))
+
+(ert-deftest gitoxide-test-raw-filename ()
+  "Preserve non-UTF-8 tree entry names byte for byte."
+  (let ((fixture (gitoxide-test--make-raw-name-repo)))
+    (unwind-protect
+        (let* ((repo (gitoxide-open (plist-get fixture :dir)))
+               (tree (gitoxide-commit-tree
+                      (gitoxide-repository-head-commit repo)))
+               (name (plist-get fixture :name))
+               (entry (seq-elt tree 0)))
+          (should (equal (gitoxide-tree-entry-name entry) name))
+          (should (equal (gitoxide-tree-entry-name (map-elt tree name)) name))
+          (should (equal (gitoxide-tree-entry-id (map-elt tree name))
+                         (gitoxide-tree-entry-id entry))))
+      (delete-directory (plist-get fixture :root) t))))
+
+(ert-deftest gitoxide-test-revwalk-laziness ()
+  "Do not materialize the whole revwalk for bounded access."
+  (gitoxide-test-with-repo fixture
+    (let* ((repo (gitoxide-open (plist-get fixture :dir)))
+           (walk (gitoxide-repository-log repo)))
+      (should (= (gitoxide-core-revwalk-cached-length
+                  (gitoxide-revwalk--handle walk))
+                 0))
+      (should (= (length (seq-take walk 1)) 1))
+      (should (= (gitoxide-core-revwalk-cached-length
+                  (gitoxide-revwalk--handle walk))
+                 1))
+      (should (= (length (seq-subseq walk 0 2)) 2))
+      (should (= (gitoxide-core-revwalk-cached-length
+                  (gitoxide-revwalk--handle walk))
+                 2))
+      (let ((fresh (gitoxide-repository-log repo)))
+        (should (= (length (seq-take fresh 100)) 3))
+        (should (= (gitoxide-core-revwalk-cached-length
+                    (gitoxide-revwalk--handle fresh))
+                   3))))))
+
+(provide 'gitoxide-test)
+;;; gitoxide-test.el ends here
