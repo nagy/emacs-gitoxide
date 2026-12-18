@@ -25,7 +25,8 @@ An optional ~gitoxide-magit.el~ adapter serves selected read-only Magit calls th
 ~gitoxide-magit-mode~ is an optional global minor mode that advises
 ~magit-process-git~ with an ~:around~ advice.  It serves a strict whitelist of
 read-only shapes (~rev-parse~, ~symbolic-ref~, ~cat-file~, ~rev-list~,
-~for-each-ref~, ~config --list -z~ and supported ~log~ formats) and falls back
+~for-each-ref~, ~branch --merged/--contains~, ~config --list -z~ and
+supported ~log~ formats) and falls back
 to Magit's external Git process for everything else, including failures,
 local-only directories, unsupported options and mailmap repositories.
 

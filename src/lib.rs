@@ -1684,6 +1684,100 @@ fn log(
     Ok(out)
 }
 
+fn branch_output_config_is_default(repo: &gix::Repository) -> bool {
+    let snapshot = repo.config_snapshot();
+    for key in [
+        "branch.sort",
+        "column.branch",
+        "column.ui",
+        "color.branch",
+        "color.ui",
+    ] {
+        if snapshot
+            .plumbing()
+            .raw_values(key)
+            .is_ok_and(|values| !values.is_empty())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return `branch --merged|--contains REV` output for REPO, or nil when unsupported.
+#[defun]
+fn branch_related(
+    repo: &RepositoryHandle,
+    relation: String,
+    rev: Vec<u8>,
+) -> Result<Option<Vec<u8>>> {
+    use gix::refs::TargetRef;
+
+    if !matches!(relation.as_str(), "merged" | "contains") {
+        return Err(log_err(format!("unknown branch relation `{relation}`")));
+    }
+    if !branch_output_config_is_default(&repo.repo) {
+        return Ok(None);
+    }
+    if !repo.repo.worktrees()?.is_empty() {
+        return Ok(None);
+    }
+    let head = repo.repo.head()?;
+    if head.is_detached() || head.is_unborn() {
+        return Ok(None);
+    }
+    let Some(head_name) = head.referent_name().map(|name| bstr_bytes(name.as_bstr())) else {
+        return Ok(None);
+    };
+    if !head_name.starts_with(b"refs/heads/") {
+        return Ok(None);
+    }
+    let spec = gix::bstr::BString::from(rev);
+    let rev_id = repo
+        .repo
+        .rev_parse_single(gix::bstr::BStr::new(&spec))?
+        .detach();
+    let rev_commit = repo
+        .repo
+        .find_object(rev_id)?
+        .peel_to_kind(gix::objs::Kind::Commit)?
+        .id;
+    let mut branches = Vec::new();
+    for reference in repo.repo.references()?.all()? {
+        let reference = reference?;
+        let full_name = reference.name().as_bstr().to_vec();
+        if !full_name.starts_with(b"refs/heads/") {
+            continue;
+        }
+        let TargetRef::Object(target_id) = reference.target() else {
+            return Ok(None);
+        };
+        let branch_commit = repo
+            .repo
+            .find_object(target_id)?
+            .peel_to_kind(gix::objs::Kind::Commit)?
+            .id;
+        let included = if relation == "merged" {
+            repo.repo.is_ancestor(branch_commit, rev_commit)?
+        } else {
+            repo.repo.is_ancestor(rev_commit, branch_commit)?
+        };
+        if included {
+            let name = full_name[b"refs/heads/".len()..].to_vec();
+            let current = full_name == head_name;
+            branches.push((name, current));
+        }
+    }
+    branches.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut out = Vec::new();
+    for (name, current) in branches {
+        out.extend_from_slice(if current { b"* " } else { b"  " });
+        out.extend_from_slice(&name);
+        out.push(b'\n');
+    }
+    Ok(Some(out))
+}
+
 fn config_key_bytes(section: &[u8], subsection: Option<&[u8]>, variable: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(
         section.len() + subsection.map_or(0, |value| value.len() + 1) + variable.len() + 2,

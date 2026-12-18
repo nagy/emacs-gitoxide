@@ -218,6 +218,93 @@
       (should-not (gitoxide-magit-test--invoke
                    (append globals '("status" "--porcelain")))))))
 
+(ert-deftest gitoxide-magit-test-branch-related ()
+  "Compare branch --merged and --contains output with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((root (plist-get fixture :root))
+           (dir (plist-get fixture :dir))
+           (first (nth 0 (plist-get fixture :commits)))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false"
+                      "-c" "color.diff=false"
+                      "-c" "diff.noPrefix=false")))
+      (clrhash gitoxide-magit--repositories)
+      (dolist (args (list '("branch" "--merged" "HEAD")
+                          '("branch" "--contains" "HEAD")
+                          (list "branch" "--contains" first)
+                          (list "branch" "--merged" first)))
+        (let ((result (gitoxide-magit-test--invoke
+                       (append globals args))))
+          (should result)
+          (should (equal (plist-get result :stdout)
+                         (apply #'gitoxide-magit-test--git-bytes dir args)))))
+      (gitoxide-test--git dir "checkout" "-q" "feature")
+      (let ((args '("branch" "--contains" "HEAD")))
+        (let ((result (gitoxide-magit-test--invoke
+                       (append globals args))))
+          (should result)
+          (should (equal (plist-get result :stdout)
+                         (apply #'gitoxide-magit-test--git-bytes dir args)))))
+      (gitoxide-test--git dir "checkout" "-q" "--detach" "HEAD")
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("branch" "--merged" "HEAD"))))
+      (gitoxide-test--git dir "checkout" "-q" "main")
+      (gitoxide-test--git dir "config" "branch.sort" "-refname")
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("branch" "--merged" "HEAD"))))
+      (gitoxide-test--git dir "config" "--unset" "branch.sort")
+      (let ((linked (expand-file-name "linked" root)))
+        (gitoxide-test--git dir "worktree" "add" "-q" "-b" "other" linked)
+        (should-not (gitoxide-magit-test--invoke
+                     (append globals '("branch" "--merged" "HEAD"))))
+        (gitoxide-test--git dir "worktree" "remove" "--force" linked))
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/alias"
+                          "refs/heads/main")
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("branch" "--merged" "HEAD"))))
+      (gitoxide-test--git dir "update-ref" "-d" "refs/heads/alias")
+      (gitoxide-test--git dir "config" "color.ui" "always")
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("branch" "--merged" "HEAD"))))
+      (gitoxide-test--git dir "config" "--unset" "color.ui")
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("branch" "-a" "--merged" "HEAD"))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("branch" "--no-merged" "HEAD"))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("branch" "--merged" "--all")))))))
+
+(ert-deftest gitoxide-magit-test-branch-cache ()
+  "Cache branch relation reads and invalidate them when refs change."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager"
+                      "-c" "core.preloadIndex=true"))
+           (args (append globals '("branch" "--contains" "HEAD"))))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (let ((first (gitoxide-magit-test--invoke args)))
+        (should first)
+        (should (= 0 (plist-get (gitoxide-magit-cache-stats) :hits)))
+        (should (= 1 (plist-get (gitoxide-magit-cache-stats) :misses))))
+      (let ((second (gitoxide-magit-test--invoke args)))
+        (should second)
+        (should (= 1 (plist-get (gitoxide-magit-cache-stats) :hits))))
+      (gitoxide-test--git dir "branch" "head-alias")
+      (let ((third (gitoxide-magit-test--invoke args)))
+        (should third)
+        (should (equal (plist-get third :stdout)
+                       (apply #'gitoxide-magit-test--git-bytes dir
+                              '("branch" "--contains" "HEAD"))))
+        (should (= 1 (plist-get (gitoxide-magit-cache-stats) :hits)))
+        (should (= 2 (plist-get (gitoxide-magit-cache-stats) :misses))))
+      (gitoxide-magit-test--invoke args)
+      (should (= 2 (plist-get (gitoxide-magit-cache-stats) :hits))))))
+
 (ert-deftest gitoxide-magit-test-fallback-and-mode ()
   "Check unsupported calls fall back and the mode toggles advice."
   (gitoxide-test-with-repo fixture

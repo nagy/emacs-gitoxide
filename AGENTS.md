@@ -63,9 +63,10 @@ tag lookup rejects lightweight tags with `user-error`.
 
 `gitoxide-magit.el` adds an optional global minor mode that advises
 `magit-process-git` with `:around`.  It matches exact read-only argv shapes
-with `pcase`, serves simple queries, `config --list -z` and supported log
-formats through the module, and falls back to external Git on any unsupported
-shape, non-zero status, stderr, remote directory, mailmap or module failure.
+with `pcase`, serves simple queries, `branch --merged`/`--contains`,
+`config --list -z` and supported log formats through the module, and falls
+back to external Git on any unsupported shape, non-zero status, stderr,
+remote directory, mailmap or module failure.
 Successful command results are memoized during Magit refreshes by effective
 arguments and a module repository state token computed once per refresh and
 covering HEAD, refs, shallow commits, object database, config and mailmap

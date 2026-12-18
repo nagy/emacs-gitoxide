@@ -39,6 +39,8 @@
 (declare-function gitoxide-core-short-id "ext:gitoxide-core-module" (repo spec))
 (declare-function gitoxide-core-config-list "ext:gitoxide-core-module"
                   (repo overrides))
+(declare-function gitoxide-core-branch-related "ext:gitoxide-core-module"
+                  (repo relation rev))
 (declare-function gitoxide-core-repository-state-token "ext:gitoxide-core-module"
                   (repo))
 (declare-function gitoxide-core-repository-reload "ext:gitoxide-core-module" (repo))
@@ -488,6 +490,12 @@ Set to 0 to disable command memoization."
    (gitoxide-repository--handle (gitoxide-magit--repository))
    (mapconcat #'identity overrides "\0")))
 
+(defun gitoxide-magit--branch-related (relation rev)
+  "Return branch listing for RELATION and REV, or nil when unsupported."
+  (gitoxide-core-branch-related
+   (gitoxide-repository--handle (gitoxide-magit--repository))
+   relation rev))
+
 (defun gitoxide-magit--match (effective-args)
   "Return a handler for EFFECTIVE-ARGS, or nil to fall back."
   (when-let* ((split (gitoxide-magit--split-global-arguments effective-args))
@@ -500,6 +508,16 @@ Set to 0 to disable command memoization."
        (lambda ()
          (when-let* ((output (gitoxide-magit--log log-args)))
            (gitoxide-magit--ok output))))
+      (`("branch" "--merged" ,rev)
+       (when (and (stringp rev) (not (string-prefix-p "-" rev)))
+         (lambda ()
+           (when-let* ((output (gitoxide-magit--branch-related "merged" rev)))
+             (gitoxide-magit--ok output)))))
+      (`("branch" "--contains" ,rev)
+       (when (and (stringp rev) (not (string-prefix-p "-" rev)))
+         (lambda ()
+           (when-let* ((output (gitoxide-magit--branch-related "contains" rev)))
+             (gitoxide-magit--ok output)))))
       ('("rev-parse" "--show-toplevel")
        (lambda ()
          (when-let* ((workdir (gitoxide-magit--workdir)))
