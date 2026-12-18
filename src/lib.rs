@@ -12,11 +12,16 @@
 
 #![deny(unsafe_code)]
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    sync::{LazyLock, Mutex},
+};
 
 use emacs::{Env, IntoLisp, Result, Value, defun};
 use gix::{
     ObjectId,
+    bstr::ByteSlice,
     objs::{Find, WriteTo},
     traverse::commit::{
         Parents, Simple,
@@ -167,8 +172,75 @@ fn path_from_bytes(path: Vec<u8>) -> Result<std::path::PathBuf> {
 
 // Repository
 
+const COMMIT_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Clone)]
+struct CachedCommit {
+    id: ObjectId,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct CommitCache {
+    entries: HashMap<ObjectId, CachedCommit>,
+    order: VecDeque<ObjectId>,
+}
+
+impl CommitCache {
+    fn get(&mut self, id: ObjectId) -> Option<CachedCommit> {
+        let cached = self.entries.get(&id)?.clone();
+        if let Some(position) = self.order.iter().position(|entry| *entry == id) {
+            self.order.remove(position);
+        }
+        self.order.push_back(id);
+        Some(cached)
+    }
+
+    fn insert(&mut self, commit: CachedCommit) {
+        let id = commit.id;
+        if self.entries.len() >= COMMIT_CACHE_CAPACITY
+            && !self.entries.contains_key(&id)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        if self.entries.insert(id, commit).is_none() {
+            self.order.push_back(id);
+        }
+    }
+}
+
+static COMMIT_CACHE: LazyLock<Mutex<CommitCache>> =
+    LazyLock::new(|| Mutex::new(CommitCache::default()));
+
+fn commit_cache() -> std::sync::MutexGuard<'static, CommitCache> {
+    COMMIT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn cached_commit_data(repo: &gix::Repository, id: ObjectId) -> Result<CachedCommit> {
+    if let Some(cached) = commit_cache().get(id) {
+        return Ok(cached);
+    }
+    let commit = repo.find_commit(id)?;
+    let cached = CachedCommit {
+        id,
+        data: commit.data.clone(),
+    };
+    commit_cache().insert(cached.clone());
+    Ok(cached)
+}
+
 struct RepositoryHandle {
     repo: gix::Repository,
+}
+
+/// Reload REPO so configuration and caches reflect disk state.
+#[defun]
+fn repository_reload(repo: &mut RepositoryHandle) -> Result<()> {
+    repo.repo.reload()?;
+    Ok(())
 }
 
 /// Open the repository at PATH.
@@ -185,6 +257,165 @@ fn discover(path: Vec<u8>) -> Result<RepositoryHandle> {
     Ok(RepositoryHandle {
         repo: gix::discover(path_from_bytes(path)?)?,
     })
+}
+
+fn hash_u64(hash: &mut u64, value: u64) {
+    for byte in value.to_le_bytes() {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    hash_u64(hash, bytes.len() as u64);
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+fn hash_option_bytes(hash: &mut u64, value: Option<&[u8]>) {
+    match value {
+        Some(bytes) => {
+            hash_u64(hash, 1);
+            hash_bytes(hash, bytes);
+        }
+        None => hash_u64(hash, 0),
+    }
+}
+
+fn hash_metadata(hash: &mut u64, path: &std::path::Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            hash_u64(hash, 1);
+            hash_u64(hash, metadata.len());
+            if let Ok(modified) = metadata.modified()
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hash_u64(hash, duration.as_secs());
+                hash_u64(hash, u64::from(duration.subsec_nanos()));
+            } else {
+                hash_u64(hash, 0);
+            }
+        }
+        Err(_) => hash_u64(hash, 0),
+    }
+}
+
+fn hash_dir_listing(hash: &mut u64, path: &std::path::Path) {
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(path) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes().to_vec();
+            let metadata = entry.metadata().ok().map(|metadata| {
+                let modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+                (
+                    metadata.len(),
+                    modified
+                        .map(|duration| (duration.as_secs(), u64::from(duration.subsec_nanos()))),
+                )
+            });
+            entries.push((bytes, metadata));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    hash_u64(hash, entries.len() as u64);
+    for (name, metadata) in entries {
+        hash_bytes(hash, &name);
+        if let Some((len, modified)) = metadata {
+            hash_u64(hash, 1);
+            hash_u64(hash, len);
+            if let Some((seconds, nanos)) = modified {
+                hash_u64(hash, seconds);
+                hash_u64(hash, nanos);
+            } else {
+                hash_u64(hash, 0);
+            }
+        } else {
+            hash_u64(hash, 0);
+        }
+    }
+}
+
+fn hash_odb_state(hash: &mut u64, repo: &gix::Repository) {
+    let objects_dir = repo.common_dir().join("objects");
+    hash_metadata(hash, &objects_dir);
+    hash_dir_listing(hash, &objects_dir);
+    hash_dir_listing(hash, &objects_dir.join("pack"));
+    hash_dir_listing(hash, &objects_dir.join("info"));
+}
+
+/// Return a token representing mutable repository state relevant to cached reads.
+#[defun]
+fn repository_state_token(repo: &RepositoryHandle) -> Result<String> {
+    use gix::refs::TargetRef;
+
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    if let Ok(head) = repo.repo.head() {
+        hash_u64(&mut hash, 1);
+        hash_option_bytes(
+            &mut hash,
+            head.referent_name().map(|name| &**name.as_bstr()),
+        );
+        match head.id().map(gix::Id::detach) {
+            Some(id) => {
+                hash_u64(&mut hash, 1);
+                hash_bytes(&mut hash, id.to_string().as_bytes());
+            }
+            None => hash_u64(&mut hash, 0),
+        }
+    } else {
+        hash_u64(&mut hash, 0);
+    }
+    let mut refs = Vec::new();
+    for reference in repo.repo.references()?.all()? {
+        let reference = reference?;
+        let name = reference.name().as_bstr().to_vec();
+        let target = match reference.target() {
+            TargetRef::Object(id) => {
+                let mut value = b"o:".to_vec();
+                value.extend_from_slice(id.to_string().as_bytes());
+                value
+            }
+            TargetRef::Symbolic(name) => {
+                let mut value = b"s:".to_vec();
+                value.extend_from_slice(name.as_bstr());
+                value
+            }
+        };
+        refs.push((name, target));
+    }
+    refs.sort_by(|left, right| left.0.cmp(&right.0));
+    hash_u64(&mut hash, refs.len() as u64);
+    for (name, target) in refs {
+        hash_bytes(&mut hash, &name);
+        hash_bytes(&mut hash, &target);
+    }
+    if let Some(commits) = repo.repo.shallow_commits()? {
+        hash_u64(&mut hash, commits.len() as u64);
+        for id in commits.iter() {
+            hash_bytes(&mut hash, id.to_string().as_bytes());
+        }
+    } else {
+        hash_u64(&mut hash, 0);
+    }
+    let snapshot = repo.repo.config_snapshot();
+    hash_bytes(&mut hash, &snapshot.plumbing().to_bstring());
+    hash_odb_state(&mut hash, &repo.repo);
+    if let Some(workdir) = repo.repo.workdir() {
+        match std::fs::read(workdir.join(".mailmap")) {
+            Ok(bytes) => {
+                hash_u64(&mut hash, 1);
+                hash_bytes(&mut hash, &bytes);
+            }
+            Err(_) => hash_u64(&mut hash, 0),
+        }
+    }
+    Ok(format!("{hash:016x}"))
 }
 
 /// Return REPO's Git directory as a unibyte string.
@@ -1304,11 +1535,19 @@ fn append_literal(out: &mut Vec<u8>, value: &[u8]) {
 }
 
 fn format_commit(
-    commit: &gix::Commit<'_>,
+    repo: &gix::Repository,
+    cached: &CachedCommit,
     tokens: &[LogToken],
     decorations: Option<&HashMap<ObjectId, Vec<Vec<u8>>>>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let commit = gix::ObjectDetached {
+        id: cached.id,
+        kind: gix::objs::Kind::Commit,
+        data: cached.data.clone(),
+    }
+    .attach(repo)
+    .try_into_commit()?;
     let uses_message = tokens
         .iter()
         .any(|token| matches!(token, LogToken::Subject | LogToken::Body));
@@ -1425,8 +1664,8 @@ fn log(
     let mut out = Vec::new();
     if no_walk.is_not_nil() {
         if max_count > 0 {
-            let commit = repo.repo.find_commit(tip)?;
-            format_commit(&commit, &tokens, decorations.as_ref(), &mut out)?;
+            let commit = cached_commit_data(&repo.repo, tip)?;
+            format_commit(&repo.repo, &commit, &tokens, decorations.as_ref(), &mut out)?;
         }
         return Ok(out);
     }
@@ -1439,8 +1678,165 @@ fn log(
             break;
         }
         let info = info.map_err(|err| log_err(err.to_string()))?;
-        let commit = repo.repo.find_commit(info.id)?;
-        format_commit(&commit, &tokens, decorations.as_ref(), &mut out)?;
+        let commit = cached_commit_data(&repo.repo, info.id)?;
+        format_commit(&repo.repo, &commit, &tokens, decorations.as_ref(), &mut out)?;
+    }
+    Ok(out)
+}
+
+fn config_key_bytes(section: &[u8], subsection: Option<&[u8]>, variable: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(
+        section.len() + subsection.map_or(0, |value| value.len() + 1) + variable.len() + 2,
+    );
+    key.extend(section.iter().map(u8::to_ascii_lowercase));
+    if let Some(subsection) = subsection {
+        key.push(b'.');
+        key.extend_from_slice(subsection);
+    }
+    key.push(b'.');
+    key.extend(variable.iter().map(u8::to_ascii_lowercase));
+    key
+}
+
+fn push_config_entry(
+    out: &mut Vec<u8>,
+    section: &[u8],
+    subsection: Option<&[u8]>,
+    variable: &[u8],
+    value: Option<&[u8]>,
+) {
+    out.extend_from_slice(&config_key_bytes(section, subsection, variable));
+    if let Some(value) = value {
+        out.push(b'\n');
+        out.extend_from_slice(value);
+    }
+    out.push(0);
+}
+
+/// Return `config --list -z` output for REPO plus OVERRIDES.
+#[defun]
+fn config_list(repo: &RepositoryHandle, overrides: Vec<u8>) -> Result<Vec<u8>> {
+    use gix::config::parse::EventRef;
+
+    let snapshot = repo.repo.config_snapshot();
+    let mut out = Vec::new();
+    for section in snapshot.plumbing().sections() {
+        if section.meta().source == gix::config::Source::EnvOverride {
+            continue;
+        }
+        let section_name_bytes: &[u8] = section.header().name();
+        if section.meta().level > 0
+            || section_name_bytes.eq_ignore_ascii_case(b"include")
+            || section_name_bytes.eq_ignore_ascii_case(b"includeif")
+        {
+            return Err(log_err(
+                "config includes are not supported by the config fast path",
+            ));
+        }
+        let section_bytes = section.to_bstring();
+        let events = gix::config::parse::Events::from_bytes(&section_bytes, None)
+            .map_err(|err| log_err(err.to_string()))?;
+        for parsed_section in events.sections() {
+            let EventRef::SectionHeader {
+                name: section_name,
+                subsection_name,
+                separator,
+            } = parsed_section.header()
+            else {
+                continue;
+            };
+            let subsection_storage = subsection_name.map(|value| {
+                let bytes: &[u8] = value;
+                let legacy = separator.is_some_and(|separator| {
+                    let bytes: &[u8] = separator;
+                    bytes == b"."
+                });
+                if legacy {
+                    bytes.iter().map(u8::to_ascii_lowercase).collect()
+                } else {
+                    bytes.to_vec()
+                }
+            });
+            let subsection_name = subsection_storage.as_deref();
+            let mut key: Option<Vec<u8>> = None;
+            let mut explicit_value = false;
+            let mut value: Option<Vec<u8>> = None;
+            let mut partial = Vec::new();
+            for event in parsed_section.body() {
+                match event {
+                    EventRef::SectionValueName(variable) => {
+                        if let Some(previous) = key.take() {
+                            push_config_entry(
+                                &mut out,
+                                section_name,
+                                subsection_name,
+                                &previous,
+                                if explicit_value {
+                                    value.as_deref()
+                                } else {
+                                    None
+                                },
+                            );
+                        }
+                        key = Some(variable.as_bytes().to_vec());
+                        explicit_value = false;
+                        value = None;
+                        partial.clear();
+                    }
+                    EventRef::KeyValueSeparator => explicit_value = true,
+                    EventRef::Value(v) => {
+                        let normalized = gix::config::value::normalize(v);
+                        value = Some(normalized.as_bytes().to_vec());
+                    }
+                    EventRef::ValueNotDone(v) => partial.extend_from_slice(v.as_bytes()),
+                    EventRef::ValueDone(v) => {
+                        partial.extend_from_slice(v.as_bytes());
+                        let normalized = gix::config::value::normalize(partial.as_slice());
+                        value = Some(normalized.as_bytes().to_vec());
+                        partial.clear();
+                    }
+                    EventRef::Comment { .. }
+                    | EventRef::SectionHeader { .. }
+                    | EventRef::Newline(_)
+                    | EventRef::Whitespace(_) => {}
+                }
+            }
+            if let Some(previous) = key {
+                push_config_entry(
+                    &mut out,
+                    section_name,
+                    subsection_name,
+                    &previous,
+                    if explicit_value {
+                        value.as_deref()
+                    } else {
+                        None
+                    },
+                );
+            }
+        }
+    }
+
+    for override_entry in overrides.split(|byte| *byte == 0) {
+        if override_entry.is_empty() {
+            continue;
+        }
+        let (key_bytes, value_bytes) = match override_entry.split_once_str(b"=") {
+            Some((key, value)) => (key, Some(value)),
+            None => (override_entry, None),
+        };
+        let Some(first_dot) = key_bytes.iter().position(|byte| *byte == b'.') else {
+            return Err(log_err("invalid config override key"));
+        };
+        let section = &key_bytes[..first_dot];
+        let rest = &key_bytes[first_dot + 1..];
+        let Some(last_dot) = rest.iter().rposition(|byte| *byte == b'.') else {
+            push_config_entry(&mut out, section, None, rest, value_bytes);
+            continue;
+        };
+        let subsection = &rest[..last_dot];
+        let variable = &rest[last_dot + 1..];
+        push_config_entry(&mut out, section, Some(subsection), variable, value_bytes);
     }
     Ok(out)
 }

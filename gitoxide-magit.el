@@ -37,6 +37,11 @@
 (declare-function gitoxide-core-log "ext:gitoxide-core-module"
                   (repo format rev max-count no-walk decorate-full use-mailmap))
 (declare-function gitoxide-core-short-id "ext:gitoxide-core-module" (repo spec))
+(declare-function gitoxide-core-config-list "ext:gitoxide-core-module"
+                  (repo overrides))
+(declare-function gitoxide-core-repository-state-token "ext:gitoxide-core-module"
+                  (repo))
+(declare-function gitoxide-core-repository-reload "ext:gitoxide-core-module" (repo))
 (declare-function gitoxide-repository-bare "gitoxide" (repository))
 (declare-function magit-process-git "magit-process"
                   (destination &rest args))
@@ -53,8 +58,32 @@
   :type 'boolean
   :group 'gitoxide-magit)
 
+(defcustom gitoxide-magit-cache-size 256
+  "Maximum number of memoized command results.
+Set to 0 to disable command memoization."
+  :type 'natnum
+  :group 'gitoxide-magit)
+
 (defvar gitoxide-magit--repositories (make-hash-table :test 'equal)
   "Cache of module repository handles keyed by directory.")
+
+(defvar gitoxide-magit--command-cache (make-hash-table :test 'equal)
+  "Memoized successful command results keyed by dependencies.")
+
+(defvar gitoxide-magit--cache-order nil
+  "Insertion order of keys in `gitoxide-magit--command-cache'.")
+
+(defvar gitoxide-magit--cache-hits 0
+  "Number of command cache hits.")
+
+(defvar gitoxide-magit--cache-misses 0
+  "Number of command cache misses.")
+
+(defvar gitoxide-magit--refresh-tokens (make-hash-table :test 'eq :weakness 'key)
+  "State tokens memoized per Magit refresh cache object.")
+
+(defvar gitoxide-magit--prepared-refreshes (make-hash-table :test 'eq :weakness 'key)
+  "Repositories already reloaded for a Magit refresh cache object.")
 
 (defconst gitoxide-magit--unsafe-environment-variables
   '("GIT_DIR"
@@ -76,6 +105,9 @@
     "GIT_REPLACE_REF_BASE"
     "GIT_NO_REPLACE_OBJECTS")
   "Environment variables that can change Git discovery or config.")
+
+(defvar gitoxide-magit--reload-repository nil
+  "Non-nil when the next cached repository lookup must reload its handle.")
 
 (defvar gitoxide-magit-mode)
 
@@ -141,14 +173,153 @@
                           "INSIDE_EMACS")))
             magit-git-environment))))
 
+(defun gitoxide-magit-clear-cache ()
+  "Clear memoized command results and reset cache statistics."
+  (interactive)
+  (clrhash gitoxide-magit--command-cache)
+  (setq gitoxide-magit--cache-order nil
+        gitoxide-magit--cache-hits 0
+        gitoxide-magit--cache-misses 0)
+  (clrhash gitoxide-magit--refresh-tokens)
+  (clrhash gitoxide-magit--prepared-refreshes))
+
+(defun gitoxide-magit--cache-trim ()
+  "Trim the command cache to `gitoxide-magit-cache-size'."
+  (if (<= gitoxide-magit-cache-size 0)
+      (progn
+        (clrhash gitoxide-magit--command-cache)
+        (setq gitoxide-magit--cache-order nil))
+    (while (and (> (hash-table-count gitoxide-magit--command-cache)
+                   gitoxide-magit-cache-size)
+                (car gitoxide-magit--cache-order))
+      (remhash (car gitoxide-magit--cache-order)
+               gitoxide-magit--command-cache)
+      (setq gitoxide-magit--cache-order
+            (cdr gitoxide-magit--cache-order)))))
+
+(defun gitoxide-magit-cache-stats ()
+  "Return a plist describing the command cache."
+  (list :entries (hash-table-count gitoxide-magit--command-cache)
+        :limit gitoxide-magit-cache-size
+        :hits gitoxide-magit--cache-hits
+        :misses gitoxide-magit--cache-misses))
+
+(defun gitoxide-magit--cache-get (key)
+  "Return the cached result for KEY, or nil."
+  (gitoxide-magit--cache-trim)
+  (when (> gitoxide-magit-cache-size 0)
+    (gethash key gitoxide-magit--command-cache)))
+
+(defun gitoxide-magit--cache-put (key value)
+  "Store KEY VALUE in the command cache."
+  (when (> gitoxide-magit-cache-size 0)
+    (unless (gethash key gitoxide-magit--command-cache)
+      (while (and (>= (hash-table-count gitoxide-magit--command-cache)
+                      gitoxide-magit-cache-size)
+                  (car gitoxide-magit--cache-order))
+        (remhash (car gitoxide-magit--cache-order)
+                 gitoxide-magit--command-cache)
+        (setq gitoxide-magit--cache-order
+              (cdr gitoxide-magit--cache-order)))
+      (setq gitoxide-magit--cache-order
+            (append gitoxide-magit--cache-order (list key))))
+    (puthash key value gitoxide-magit--command-cache)))
+
+(defun gitoxide-magit--run-cached (key-function handler)
+  "Run KEY-FUNCTION for a cache key, then memoize successful HANDLER results."
+  (if (<= gitoxide-magit-cache-size 0)
+      (progn
+        (when (> (hash-table-count gitoxide-magit--command-cache) 0)
+          (gitoxide-magit--cache-trim))
+        (funcall handler))
+    (let ((key (condition-case nil
+                   (funcall key-function)
+                 (error nil))))
+      (if (not key)
+          (funcall handler)
+        (if-let* ((cached (gitoxide-magit--cache-get key)))
+            (progn
+              (cl-incf gitoxide-magit--cache-hits)
+              cached)
+          (cl-incf gitoxide-magit--cache-misses)
+          (let ((result (funcall handler)))
+            (when (and result
+                       (eql (plist-get result :status) 0)
+                       (string-empty-p (or (plist-get result :stderr) "")))
+              (gitoxide-magit--cache-put key result))
+            result))))))
+
+(defun gitoxide-magit--uncacheable-argument-p (argument)
+  "Return non-nil when ARGUMENT depends on reflogs or a pseudo ref."
+  (and (stringp argument)
+       (let ((case-fold-search nil))
+         (or (string-match-p "@{" argument)
+             (and (string-match-p "\\`[A-Z][A-Z0-9_]*\\'" argument)
+                  (not (equal argument "HEAD")))))))
+
+(defun gitoxide-magit--refresh-key ()
+  "Return the current Magit refresh cache object, if any."
+  (and (boundp 'magit--refresh-cache)
+       (consp magit--refresh-cache)
+       magit--refresh-cache))
+
+(defun gitoxide-magit--state-token ()
+  "Return the repository state token for the current refresh."
+  (let* ((directory (expand-file-name default-directory))
+         (refresh (gitoxide-magit--refresh-key))
+         (cached (and refresh (gethash refresh gitoxide-magit--refresh-tokens))))
+    (if (and cached (equal (car cached) directory))
+        (cdr cached)
+      (let ((token
+             (gitoxide-core-repository-state-token
+              (gitoxide-repository--handle (gitoxide-magit--repository)))))
+        (when refresh
+          (puthash refresh (cons directory token) gitoxide-magit--refresh-tokens))
+        token))))
+
+(defun gitoxide-magit--command-cache-key (effective-args)
+  "Return a dependency key for EFFECTIVE-ARGS, or nil."
+  (when (and (> gitoxide-magit-cache-size 0)
+             (gitoxide-magit--refresh-key)
+             (not (cl-some #'gitoxide-magit--uncacheable-argument-p
+                           effective-args)))
+    (list (expand-file-name default-directory)
+          effective-args
+          (gitoxide-magit--state-token))))
+
+(defun gitoxide-magit--cache-handler (effective-args handler)
+  "Return a memoizing wrapper for EFFECTIVE-ARGS and HANDLER."
+  (lambda ()
+    (let ((gitoxide-magit--reload-repository t))
+      (gitoxide-magit--run-cached
+       (lambda ()
+         (gitoxide-magit--command-cache-key effective-args))
+       handler))))
+
 (defun gitoxide-magit--repository ()
   "Return a fresh `gitoxide-repository' for `default-directory'."
   (let* ((directory (expand-file-name default-directory))
-         (handle (gethash directory gitoxide-magit--repositories)))
+         (handle (gethash directory gitoxide-magit--repositories))
+         (fresh nil)
+         (refresh (gitoxide-magit--refresh-key))
+         (needs-reload nil))
     (unless handle
       (setq handle (gitoxide-repository--handle
-                    (gitoxide-discover directory)))
+                    (gitoxide-discover directory))
+            fresh t)
       (puthash directory handle gitoxide-magit--repositories))
+    (if refresh
+        (unless (equal (gethash refresh gitoxide-magit--prepared-refreshes)
+                       directory)
+          (when (and (not fresh) gitoxide-magit--reload-repository)
+            (setq needs-reload t))
+          (when needs-reload
+            (gitoxide-core-repository-reload handle))
+          (puthash refresh directory gitoxide-magit--prepared-refreshes))
+      (when (and (not fresh) gitoxide-magit--reload-repository)
+        (gitoxide-core-repository-reload handle)))
+    (when gitoxide-magit--reload-repository
+      (setq gitoxide-magit--reload-repository nil))
     (gitoxide--repository-from-handle handle)))
 
 (defun gitoxide-magit--ok (stdout)
@@ -311,13 +482,20 @@
      (plist-get parsed :decorate-full)
      (plist-get parsed :use-mailmap))))
 
+(defun gitoxide-magit--config-list (overrides)
+  "Return `config --list -z' output for OVERRIDES."
+  (gitoxide-core-config-list
+   (gitoxide-repository--handle (gitoxide-magit--repository))
+   (mapconcat #'identity overrides "\0")))
+
 (defun gitoxide-magit--match (effective-args)
   "Return a handler for EFFECTIVE-ARGS, or nil to fall back."
   (when-let* ((split (gitoxide-magit--split-global-arguments effective-args))
               (command (car split))
               (rest (cadr split)))
     (when (gitoxide-magit--known-overrides-p (caddr split))
-      (pcase (cons command rest)
+      (when-let* ((handler
+                   (pcase (cons command rest)
         (`("log" . ,log-args)
        (lambda ()
          (when-let* ((output (gitoxide-magit--log log-args)))
@@ -362,7 +540,12 @@
          (lambda ()
            (gitoxide-magit--ok
             (gitoxide-magit--for-each-ref-refname pattern)))))
-      (_ nil)))))
+      ('("config" "--list" "-z")
+       (lambda ()
+         (gitoxide-magit--ok
+          (gitoxide-magit--config-list (caddr split)))))
+        (_ nil))))
+        (gitoxide-magit--cache-handler effective-args handler)))))
 
 (defun gitoxide-magit--supported-destination-p (destination)
   "Return non-nil when DESTINATION is supported by the adapter."
@@ -451,9 +634,11 @@ else falls back to Magit's normal Git subprocess."
         (require 'magit-process)
         (advice-add 'magit-process-git :around
                     #'gitoxide-magit--around-process-git)
+        (gitoxide-magit-clear-cache)
         (clrhash gitoxide-magit--repositories))
     (advice-remove 'magit-process-git
                    #'gitoxide-magit--around-process-git)
+    (gitoxide-magit-clear-cache)
     (clrhash gitoxide-magit--repositories)))
 
 (provide 'gitoxide-magit)

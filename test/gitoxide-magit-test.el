@@ -33,9 +33,12 @@
 
 (defun gitoxide-magit-test--invoke (args)
   "Return module output plist for ARGS, or nil when unmatched."
-  (let ((handler (gitoxide-magit--match args)))
+  (let ((handler (gitoxide-magit--match args))
+        (refresh-key (list (cons 0 0))))
     (when handler
-      (funcall handler))))
+      (cl-letf (((symbol-function 'gitoxide-magit--refresh-key)
+                 (lambda () refresh-key)))
+        (funcall handler)))))
 
 (defun gitoxide-magit-test--git-bytes (directory &rest args)
   "Run git in DIRECTORY with ARGS and return unibyte stdout."
@@ -46,6 +49,14 @@
                 "GIT_CONFIG_NOSYSTEM=1"
                 "GIT_TERMINAL_PROMPT=0")
           process-environment)))
+    (with-temp-buffer
+      (let ((status (apply #'call-process "git" nil t nil args)))
+        (should (zerop status))
+        (buffer-substring-no-properties (point-min) (point-max))))))
+
+(defun gitoxide-magit-test--git-env-bytes (directory &rest args)
+  "Run git in DIRECTORY with ARGS using the current environment."
+  (let ((default-directory directory))
     (with-temp-buffer
       (let ((status (apply #'call-process "git" nil t nil args)))
         (should (zerop status))
@@ -254,6 +265,82 @@
         (gitoxide-magit-mode -1))
       (should-not (advice-member-p #'gitoxide-magit--around-process-git
                                    'magit-process-git)))))
+
+(ert-deftest gitoxide-magit-test-config-list ()
+  "Compare supported config --list output with Git and reload edits."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false"))
+           (args (append globals '("config" "--list" "-z")))
+           (expected (lambda ()
+                       (apply #'gitoxide-magit-test--git-env-bytes
+                              dir args))))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (let ((result (gitoxide-magit-test--invoke args)))
+        (should result)
+        (should (equal (plist-get result :stdout) (funcall expected))))
+      (let ((result (gitoxide-magit-test--invoke args)))
+        (should result)
+        (should (= 1 (plist-get (gitoxide-magit-cache-stats) :hits))))
+      (write-region "\n[Foo.Bar]\nKey = V\n" nil
+                    (expand-file-name ".git/config" dir) t 'quiet)
+      (let ((result (gitoxide-magit-test--invoke args)))
+        (should result)
+        (should (equal (plist-get result :stdout) (funcall expected)))
+        (should (= 1 (plist-get (gitoxide-magit-cache-stats) :hits))))
+      (let ((extra (expand-file-name ".git/extra.config" dir)))
+        (write-region "[extra]\nkey = value\n" nil extra nil 'quiet)
+        (write-region "\n[include]\npath = extra.config\n" nil
+                      (expand-file-name ".git/config" dir) t 'quiet)
+        (should-error (gitoxide-magit-test--invoke args))))))
+
+(ert-deftest gitoxide-magit-test-command-cache ()
+  "Cache successful results and invalidate on repository state changes."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager"
+                      "-c" "core.preloadIndex=true"))
+           (args (append globals '("symbolic-ref" "--short" "HEAD"))))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (let ((first (gitoxide-magit-test--invoke args)))
+        (should first)
+        (should (equal (plist-get first :stdout) "main\n"))
+        (should (= 0 (plist-get (gitoxide-magit-cache-stats) :hits)))
+        (should (= 1 (plist-get (gitoxide-magit-cache-stats) :misses))))
+      (let ((second (gitoxide-magit-test--invoke args)))
+        (should second)
+        (should (equal (plist-get second :stdout) "main\n"))
+        (should (= 1 (plist-get (gitoxide-magit-cache-stats) :hits))))
+      (let ((log-args (append globals
+                              '("log" "--format=%h %s"
+                                "--max-count=2" "--use-mailmap"
+                                "--no-prefix" "HEAD" "--"))))
+        (should (gitoxide-magit-test--invoke log-args))
+        (should (gitoxide-magit-test--invoke log-args))
+        (should (= 2 (plist-get (gitoxide-magit-cache-stats) :hits))))
+      (gitoxide-test--git dir "checkout" "-q" "-b" "cached-branch")
+      (let ((third (gitoxide-magit-test--invoke args)))
+        (should third)
+        (should (equal (plist-get third :stdout) "cached-branch\n"))
+        (should (= 2 (plist-get (gitoxide-magit-cache-stats) :hits)))
+        (should (= 3 (plist-get (gitoxide-magit-cache-stats) :misses))))
+      (let ((gitoxide-magit-cache-size 1))
+        (gitoxide-magit--cache-trim)
+        (should (<= (plist-get (gitoxide-magit-cache-stats) :entries) 1)))
+      (let ((gitoxide-magit-cache-size 0))
+        (gitoxide-magit-test--invoke args)
+        (should (= 0 (plist-get (gitoxide-magit-cache-stats) :entries))))
+      (dolist (argument '("FETCH_HEAD" "HEAD@{1}" "main@{upstream}"))
+        (should (gitoxide-magit--uncacheable-argument-p argument)))
+      (dolist (argument '("HEAD" "HEAD~1" "HEAD^{commit}" "main"))
+        (should-not (gitoxide-magit--uncacheable-argument-p argument))))))
 
 (provide 'gitoxide-magit-test)
 ;;; gitoxide-magit-test.el ends here
