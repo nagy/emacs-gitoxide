@@ -25,16 +25,20 @@ An optional ~gitoxide-magit.el~ adapter serves selected read-only Magit calls th
 ~gitoxide-magit-mode~ is an optional global minor mode that advises
 ~magit-process-git~ with an ~:around~ advice.  It serves a strict whitelist of
 read-only shapes (~rev-parse~, ~symbolic-ref~, ~cat-file~, ~rev-list~,
-~for-each-ref~, ~branch --merged/--contains~, ~config --list -z~ and
-supported ~log~ formats) and falls back
-to Magit's external Git process for everything else, including failures,
+~for-each-ref~, ~branch --merged/--contains~, ~describe --contains~,
+~config --list -z~ and supported ~log~ formats) and falls back to Magit's
+external Git process for everything else, including untrusted failures,
 local-only directories, unsupported options and mailmap repositories.
+Module-detected ~describe --contains~ failures are served and cached as
+trusted results.
 
-Successful results are memoized by repository state token plus effective
-arguments.  The token covers HEAD, references, shallow boundaries, config and
-mailmap state, so cached results survive Magit refreshes only while their
-dependencies stay unchanged.  Immutable commit objects are also cached per repository
-object store.  Set ~gitoxide-magit-cache-size~ to 0 to disable command
+Successful results and trusted failures are memoized by repository state
+token plus effective arguments.  The token covers HEAD, references, shallow
+boundaries, config and mailmap state, so cached results survive Magit
+refreshes only while their dependencies stay unchanged.  Failed
+~describe --contains~ calls that fell back to external Git are memoized too.
+Immutable commit objects are also cached per repository object store.
+Set ~gitoxide-magit-cache-size~ to 0 to disable command
 memoization, use ~M-x gitoxide-magit-clear-cache~ to clear it, and inspect
 ~gitoxide-magit-cache-stats~ for entry and hit counts.
 

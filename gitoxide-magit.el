@@ -39,6 +39,8 @@
 (declare-function gitoxide-core-short-id "ext:gitoxide-core-module" (repo spec))
 (declare-function gitoxide-core-config-list "ext:gitoxide-core-module"
                   (repo overrides))
+(declare-function gitoxide-core-describe-contains "ext:gitoxide-core-module"
+                  (repo rev))
 (declare-function gitoxide-core-branch-related "ext:gitoxide-core-module"
                   (repo relation rev))
 (declare-function gitoxide-core-repository-state-token "ext:gitoxide-core-module"
@@ -228,7 +230,8 @@ Set to 0 to disable command memoization."
     (puthash key value gitoxide-magit--command-cache)))
 
 (defun gitoxide-magit--run-cached (key-function handler)
-  "Run KEY-FUNCTION for a cache key, then memoize successful HANDLER results."
+  "Run KEY-FUNCTION for a cache key, then memoize HANDLER results.
+Memoize successful results and results marked trusted."
   (if (<= gitoxide-magit-cache-size 0)
       (progn
         (when (> (hash-table-count gitoxide-magit--command-cache) 0)
@@ -246,8 +249,9 @@ Set to 0 to disable command memoization."
           (cl-incf gitoxide-magit--cache-misses)
           (let ((result (funcall handler)))
             (when (and result
-                       (eql (plist-get result :status) 0)
-                       (string-empty-p (or (plist-get result :stderr) "")))
+                       (or (and (eql (plist-get result :status) 0)
+                                (string-empty-p (or (plist-get result :stderr) "")))
+                           (eq (plist-get result :trusted) t)))
               (gitoxide-magit--cache-put key result))
             result))))))
 
@@ -496,6 +500,15 @@ Set to 0 to disable command memoization."
    (gitoxide-repository--handle (gitoxide-magit--repository))
    relation rev))
 
+(defun gitoxide-magit--describe-contains (rev)
+  "Return result plist for `describe --contains REV', or nil when unsupported."
+  (pcase (gitoxide-core-describe-contains
+          (gitoxide-repository--handle (gitoxide-magit--repository))
+          rev)
+    (`(0 ,stdout "") (gitoxide-magit--ok stdout))
+    (`(,status ,stdout ,stderr)
+     (list :status status :stdout stdout :stderr stderr :trusted t))))
+
 (defun gitoxide-magit--match (effective-args)
   "Return a handler for EFFECTIVE-ARGS, or nil to fall back."
   (when-let* ((split (gitoxide-magit--split-global-arguments effective-args))
@@ -508,6 +521,10 @@ Set to 0 to disable command memoization."
        (lambda ()
          (when-let* ((output (gitoxide-magit--log log-args)))
            (gitoxide-magit--ok output))))
+      (`("describe" "--contains" ,rev)
+       (when (and (stringp rev) (not (string-prefix-p "-" rev)))
+         (lambda ()
+           (gitoxide-magit--describe-contains rev))))
       (`("branch" "--merged" ,rev)
        (when (and (stringp rev) (not (string-prefix-p "-" rev)))
          (lambda ()
@@ -581,20 +598,98 @@ Set to 0 to disable command memoization."
            output
            (car (magit--process-coding-system)))))
 
-(defun gitoxide-magit--write-output (destination stdout)
-  "Write to DESTINATION STDOUT.  Return non-nil on success."
+(defun gitoxide-magit--write-output (destination stdout stderr)
+  "Write to DESTINATION STDOUT and STDERR.  Return non-nil on success."
   (cond
    ((null destination) t)
    ((eq destination t)
     (gitoxide-magit--insert-output stdout)
+    (unless (string-empty-p stderr)
+      (gitoxide-magit--insert-output stderr))
     t)
    ((and (consp destination) (eq (car destination) t))
     (gitoxide-magit--insert-output stdout)
     (when-let* ((stderr-file (cadr destination)))
       (let ((coding-system-for-write 'no-conversion))
-        (write-region "" nil stderr-file nil 'quiet)))
+        (write-region stderr nil stderr-file nil 'quiet)))
     t)
    (t nil)))
+
+(defun gitoxide-magit--describe-contains-shape-p (effective-args)
+  "Return non-nil when EFFECTIVE-ARGS are `describe --contains REV'."
+  (when-let* ((split (gitoxide-magit--split-global-arguments effective-args))
+              (command (car split))
+              (rest (cadr split)))
+    (and (gitoxide-magit--known-overrides-p (caddr split))
+         (equal command "describe")
+         (equal (length rest) 2)
+         (equal (car rest) "--contains")
+         (stringp (cadr rest))
+         (not (string-prefix-p "-" (cadr rest))))))
+
+(defun gitoxide-magit--capture-external-result (function args)
+  "Call FUNCTION with ARGS and return unibyte status, stdout and stderr."
+  (let ((buffer (generate-new-buffer " *gitoxide-magit-capture*"))
+        (stderr-file (make-temp-file "gitoxide-magit-stderr-")))
+    (delete-file stderr-file)
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (set-buffer-multibyte nil))
+          (let ((status
+                 (cl-letf (((symbol-function 'magit--process-coding-system)
+                            (lambda () '(no-conversion . no-conversion))))
+                   (apply function (list buffer stderr-file) args))))
+            (list :status status
+                  :stdout (with-current-buffer buffer
+                            (buffer-substring-no-properties
+                             (point-min) (point-max)))
+                  :stderr (if (file-exists-p stderr-file)
+                              (with-temp-buffer
+                                (set-buffer-multibyte nil)
+                                (insert-file-contents-literally stderr-file)
+                                (buffer-substring-no-properties
+                                 (point-min) (point-max)))
+                            ""))))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer))
+      (when (file-exists-p stderr-file)
+        (delete-file stderr-file)))))
+
+(defun gitoxide-magit--fallback (function destination args effective)
+  "Run external Git via FUNCTION for DESTINATION and ARGS.
+Memoize negative `describe --contains' results for EFFECTIVE."
+  (if (not (and effective
+                (gitoxide-magit--describe-contains-shape-p effective)
+                (gitoxide-magit--supported-destination-p destination)))
+      (apply function destination args)
+    (let ((key (condition-case nil
+                   (gitoxide-magit--command-cache-key effective)
+                 (error nil))))
+      (if (not key)
+          (apply function destination args)
+        (if-let* ((cached (gitoxide-magit--cache-get key)))
+            (progn
+              (cl-incf gitoxide-magit--cache-hits)
+              (gitoxide-magit--write-output
+               destination
+               (or (plist-get cached :stdout) "")
+               (or (plist-get cached :stderr) ""))
+              (plist-get cached :status))
+          (let* ((result (gitoxide-magit--capture-external-result
+                          function args))
+                 (status (plist-get result :status))
+                 (stderr (or (plist-get result :stderr) "")))
+            (when (and (integerp status)
+                       (or (not (zerop status))
+                           (not (string-empty-p stderr))))
+              (setq result (append result '(:trusted t)))
+              (gitoxide-magit--cache-put key result))
+            (gitoxide-magit--write-output
+             destination
+             (or (plist-get result :stdout) "")
+             (or (plist-get result :stderr) ""))
+            status))))))
 
 (defun gitoxide-magit--usable-p ()
   "Return non-nil when the interceptor can run for this call."
@@ -618,7 +713,7 @@ FUNCTION whenever the call is unsupported or the module fails."
               (error nil)))
            (handler (and effective (gitoxide-magit--match effective))))
       (if (not handler)
-          (apply function destination args)
+          (gitoxide-magit--fallback function destination args effective)
         (let ((result
                (condition-case error
                    (funcall handler)
@@ -627,15 +722,17 @@ FUNCTION whenever the call is unsupported or the module fails."
                     (message "gitoxide-magit fallback: %S" error))
                   nil))))
           (if (not result)
-              (apply function destination args)
+              (gitoxide-magit--fallback function destination args effective)
             (let ((status (plist-get result :status))
                   (stdout (or (plist-get result :stdout) ""))
                   (stderr (or (plist-get result :stderr) "")))
               (if (or (not (integerp status))
-                      (not (zerop status))
-                      (not (string-empty-p stderr)))
-                  (apply function destination args)
-                (if (gitoxide-magit--write-output destination stdout)
+                      (and (not (eq (plist-get result :trusted) t))
+                           (or (not (zerop status))
+                               (not (string-empty-p stderr)))))
+                  (gitoxide-magit--fallback
+                   function destination args effective)
+                (if (gitoxide-magit--write-output destination stdout stderr)
                     status
                   (apply function destination args))))))))))
 

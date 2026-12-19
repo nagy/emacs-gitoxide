@@ -14,7 +14,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{LazyLock, Mutex},
 };
 
@@ -341,6 +341,55 @@ fn hash_dir_listing(hash: &mut u64, path: &std::path::Path) {
     }
 }
 
+fn hash_file_contents(hash: &mut u64, path: &std::path::Path) {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            hash_u64(hash, 1);
+            hash_bytes(hash, &bytes);
+        }
+        Err(_) => hash_u64(hash, 0),
+    }
+}
+
+fn hash_grafts(hash: &mut u64, repo: &gix::Repository) {
+    let git_dir = repo.git_dir().join("info/grafts");
+    let common_dir = repo.common_dir().join("info/grafts");
+    hash_file_contents(hash, &git_dir);
+    if common_dir != git_dir {
+        hash_file_contents(hash, &common_dir);
+    }
+}
+
+fn hash_pseudo_refs(hash: &mut u64, repo: &gix::Repository) {
+    let mut paths = Vec::new();
+    let mut bases = vec![repo.git_dir()];
+    if repo.common_dir() != repo.git_dir() {
+        bases.push(repo.common_dir());
+    }
+    for base in bases {
+        let Ok(entries) = std::fs::read_dir(base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if (bytes == b"HEAD" || bytes.ends_with(b"_HEAD"))
+                && entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_file() || kind.is_symlink())
+            {
+                paths.push((bytes.to_vec(), entry.path()));
+            }
+        }
+    }
+    paths.sort_by(|left, right| left.0.cmp(&right.0));
+    hash_u64(hash, paths.len() as u64);
+    for (name, path) in paths {
+        hash_bytes(hash, &name);
+        hash_file_contents(hash, &path);
+    }
+}
+
 fn hash_odb_state(hash: &mut u64, repo: &gix::Repository) {
     let objects_dir = repo.common_dir().join("objects");
     hash_metadata(hash, &objects_dir);
@@ -395,6 +444,8 @@ fn repository_state_token(repo: &RepositoryHandle) -> Result<String> {
         hash_bytes(&mut hash, &name);
         hash_bytes(&mut hash, &target);
     }
+    hash_pseudo_refs(&mut hash, &repo.repo);
+    hash_grafts(&mut hash, &repo.repo);
     if let Some(commits) = repo.repo.shallow_commits()? {
         hash_u64(&mut hash, commits.len() as u64);
         for id in commits.iter() {
@@ -1776,6 +1827,519 @@ fn branch_related(
         out.push(b'\n');
     }
     Ok(Some(out))
+}
+
+const NAME_REV_MERGE_TRAVERSAL_WEIGHT: u64 = 65_535;
+const NAME_REV_CUTOFF_DATE_SLOP: i64 = 86_400;
+
+struct NameRevCommit {
+    time: i64,
+    parents: Vec<ObjectId>,
+}
+
+#[derive(Clone)]
+struct RevName {
+    tip_name: Vec<u8>,
+    taggerdate: i64,
+    generation: u64,
+    distance: u64,
+    from_tag: bool,
+}
+
+struct TagTip {
+    full_name: Vec<u8>,
+    short_name: Vec<u8>,
+    commit_id: Option<ObjectId>,
+    taggerdate: i64,
+    deref: bool,
+}
+
+struct NameRevContext<'repo> {
+    repo: &'repo gix::Repository,
+    graph: Option<gix::commitgraph::Graph>,
+    shallow: Option<gix::shallow::Commits>,
+    cutoff: i64,
+    generation_cutoff: u32,
+    commits: HashMap<ObjectId, NameRevCommit>,
+}
+
+impl<'repo> NameRevContext<'repo> {
+    fn new(repo: &'repo gix::Repository, target: ObjectId) -> Result<Self> {
+        let graph = repo.commit_graph_if_enabled()?;
+        let shallow = repo.shallow_commits()?;
+        let cutoff = {
+            let time = repo.find_commit(target)?.time()?.seconds;
+            if time > NAME_REV_CUTOFF_DATE_SLOP {
+                time - NAME_REV_CUTOFF_DATE_SLOP
+            } else {
+                0
+            }
+        };
+        let generation = graph
+            .as_ref()
+            .and_then(|graph| graph.commit_by_id(target))
+            .map(|commit| commit.generation())
+            .filter(|generation| *generation != 0)
+            .unwrap_or(gix::commitgraph::GENERATION_NUMBER_INFINITY);
+        Ok(Self {
+            repo,
+            graph,
+            shallow,
+            cutoff,
+            generation_cutoff: generation,
+            commits: HashMap::new(),
+        })
+    }
+
+    fn generation(&self, id: ObjectId) -> u32 {
+        self.graph
+            .as_ref()
+            .and_then(|graph| graph.commit_by_id(id))
+            .map(|commit| commit.generation())
+            .filter(|generation| *generation != 0)
+            .unwrap_or(gix::commitgraph::GENERATION_NUMBER_INFINITY)
+    }
+
+    fn commit(&mut self, id: ObjectId) -> Result<NameRevCommit> {
+        if let Some(commit) = self.commits.get(&id) {
+            return Ok(NameRevCommit {
+                time: commit.time,
+                parents: commit.parents.clone(),
+            });
+        }
+        let commit = self.repo.find_commit(id)?;
+        let time = commit.time()?.seconds;
+        let is_shallow = self
+            .shallow
+            .as_ref()
+            .is_some_and(|commits| commits.binary_search(&id).is_ok());
+        let parents = if is_shallow {
+            Vec::new()
+        } else {
+            commit.parent_ids().map(gix::Id::detach).collect()
+        };
+        self.commits.insert(
+            id,
+            NameRevCommit {
+                time,
+                parents: parents.clone(),
+            },
+        );
+        Ok(NameRevCommit { time, parents })
+    }
+
+    fn before_cutoff(&mut self, id: ObjectId) -> Result<bool> {
+        if self.generation_cutoff < gix::commitgraph::GENERATION_NUMBER_INFINITY {
+            Ok(self.generation_cutoff != 0 && self.generation(id) < self.generation_cutoff)
+        } else {
+            Ok(self.commit(id)?.time < self.cutoff)
+        }
+    }
+}
+
+const fn effective_name_distance(name: &RevName) -> u64 {
+    name.distance
+        + if name.generation > 0 {
+            NAME_REV_MERGE_TRAVERSAL_WEIGHT
+        } else {
+            0
+        }
+}
+
+const fn is_better_name(
+    name: &RevName,
+    taggerdate: i64,
+    generation: u64,
+    distance: u64,
+    from_tag: bool,
+) -> bool {
+    let name_distance = effective_name_distance(name);
+    let new_distance = distance
+        + if generation > 0 {
+            NAME_REV_MERGE_TRAVERSAL_WEIGHT
+        } else {
+            0
+        };
+    if from_tag && name.from_tag {
+        return name_distance > new_distance;
+    }
+    if name.from_tag != from_tag {
+        return from_tag;
+    }
+    if name_distance != new_distance {
+        return name_distance > new_distance;
+    }
+    if name.taggerdate != taggerdate {
+        return name.taggerdate > taggerdate;
+    }
+    false
+}
+
+fn create_or_update_name(
+    names: &mut HashMap<ObjectId, RevName>,
+    commit: ObjectId,
+    taggerdate: i64,
+    generation: u64,
+    distance: u64,
+    from_tag: bool,
+) -> bool {
+    if names
+        .get(&commit)
+        .is_some_and(|name| !is_better_name(name, taggerdate, generation, distance, from_tag))
+    {
+        return false;
+    }
+    let name = names.entry(commit).or_insert_with(|| RevName {
+        tip_name: Vec::new(),
+        taggerdate,
+        generation,
+        distance,
+        from_tag,
+    });
+    name.taggerdate = taggerdate;
+    name.generation = generation;
+    name.distance = distance;
+    name.from_tag = from_tag;
+    true
+}
+
+fn parent_name(name: &RevName, parent_number: usize) -> Vec<u8> {
+    let tip = name.tip_name.strip_suffix(b"^0").unwrap_or(&name.tip_name);
+    let mut out = tip.to_vec();
+    if name.generation > 0 {
+        out.extend_from_slice(format!("~{}", name.generation).as_bytes());
+    }
+    out.extend_from_slice(format!("^{parent_number}").as_bytes());
+    out
+}
+
+fn rev_name(name: &RevName) -> Vec<u8> {
+    if name.generation == 0 {
+        return name.tip_name.clone();
+    }
+    let tip = name.tip_name.strip_suffix(b"^0").unwrap_or(&name.tip_name);
+    let mut out = tip.to_vec();
+    out.extend_from_slice(format!("~{}", name.generation).as_bytes());
+    out
+}
+
+fn name_rev(
+    context: &mut NameRevContext<'_>,
+    names: &mut HashMap<ObjectId, RevName>,
+    start: ObjectId,
+    tip_name: &[u8],
+    taggerdate: i64,
+    from_tag: bool,
+    deref: bool,
+) -> Result<()> {
+    if context.before_cutoff(start)? {
+        return Ok(());
+    }
+    if !create_or_update_name(names, start, taggerdate, 0, 0, from_tag) {
+        return Ok(());
+    }
+    let start_tip = if deref {
+        let mut tip = tip_name.to_vec();
+        tip.extend_from_slice(b"^0");
+        tip
+    } else {
+        tip_name.to_vec()
+    };
+    if let Some(name) = names.get_mut(&start) {
+        name.tip_name = start_tip;
+    }
+    let mut stack = vec![start];
+    let mut parents_to_queue = Vec::new();
+    while let Some(commit) = stack.pop() {
+        let name = names
+            .get(&commit)
+            .cloned()
+            .ok_or_else(|| log_err("missing name-rev state"))?;
+        let parents = context.commit(commit)?.parents;
+        parents_to_queue.clear();
+        for (index, parent) in parents.into_iter().enumerate() {
+            let parent_number = index + 1;
+            if context.before_cutoff(parent)? {
+                continue;
+            }
+            let (generation, distance) = if parent_number > 1 {
+                (0, name.distance + NAME_REV_MERGE_TRAVERSAL_WEIGHT)
+            } else {
+                (name.generation + 1, name.distance + 1)
+            };
+            if create_or_update_name(names, parent, taggerdate, generation, distance, from_tag) {
+                let parent_tip = if parent_number > 1 {
+                    parent_name(&name, parent_number)
+                } else {
+                    name.tip_name.clone()
+                };
+                if let Some(parent_name) = names.get_mut(&parent) {
+                    parent_name.tip_name = parent_tip;
+                }
+                parents_to_queue.push(parent);
+            }
+        }
+        while let Some(parent) = parents_to_queue.pop() {
+            stack.push(parent);
+        }
+    }
+    Ok(())
+}
+
+fn top_level_ref_exists(repo: &gix::Repository, name: &[u8]) -> bool {
+    let Ok(relative) = path_from_bytes(name.to_vec()) else {
+        return false;
+    };
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return false;
+    }
+    let mut bases = vec![repo.git_dir()];
+    if repo.common_dir() != repo.git_dir() {
+        bases.push(repo.common_dir());
+    }
+    bases.into_iter().any(|base| {
+        std::fs::metadata(base.join(&relative)).is_ok_and(|metadata| metadata.is_file())
+    })
+}
+
+fn reference_name_exists(repo: &gix::Repository, refs: &HashSet<Vec<u8>>, name: &[u8]) -> bool {
+    refs.contains(name) || (!name.starts_with(b"refs/") && top_level_ref_exists(repo, name))
+}
+
+fn collect_ref_names(repo: &gix::Repository) -> Result<HashSet<Vec<u8>>> {
+    let mut refs = HashSet::new();
+    for reference in repo.references()?.all()? {
+        refs.insert(reference?.name().as_bstr().to_vec());
+    }
+    Ok(refs)
+}
+
+fn revision_ref_token(rev: &[u8]) -> Option<&[u8]> {
+    if rev.is_empty() {
+        return None;
+    }
+    let mut end = rev.len();
+    for (index, byte) in rev.iter().enumerate() {
+        if matches!(byte, b'~' | b'^' | b':') {
+            end = index;
+            break;
+        }
+        if *byte == b'@' && rev.get(index + 1) == Some(&b'{') {
+            end = index;
+            break;
+        }
+    }
+    let token = &rev[..end];
+    (!token.is_empty()).then_some(token)
+}
+
+fn is_full_oid_token(token: &[u8]) -> bool {
+    matches!(token.len(), 40 | 64) && token.iter().all(u8::is_ascii_hexdigit)
+}
+
+fn revision_needs_ref_check(rev: &[u8]) -> bool {
+    revision_ref_token(rev)
+        .is_some_and(|token| token != b"HEAD" && token != b"@" && !is_full_oid_token(token))
+}
+
+fn revision_resolves_ambiguously(
+    repo: &gix::Repository,
+    rev: &[u8],
+    refs: &HashSet<Vec<u8>>,
+) -> bool {
+    let Some(token) = revision_ref_token(rev) else {
+        return false;
+    };
+    if token == b"HEAD" || token == b"@" || is_full_oid_token(token) {
+        return false;
+    }
+    let mut candidates = Vec::with_capacity(6);
+    candidates.push(token.to_vec());
+    for prefix in [
+        b"refs/".as_slice(),
+        b"refs/tags/".as_slice(),
+        b"refs/heads/".as_slice(),
+        b"refs/remotes/".as_slice(),
+    ] {
+        let mut name = prefix.to_vec();
+        name.extend_from_slice(token);
+        candidates.push(name);
+    }
+    let mut remote_head = b"refs/remotes/".to_vec();
+    remote_head.extend_from_slice(token);
+    remote_head.extend_from_slice(b"/HEAD");
+    candidates.push(remote_head);
+    let mut matches = 0;
+    for candidate in candidates {
+        if reference_name_exists(repo, refs, &candidate) {
+            matches += 1;
+            if matches > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn shorten_tag_name(repo: &gix::Repository, full_name: &[u8], refs: &HashSet<Vec<u8>>) -> Vec<u8> {
+    if let Some(tag) = full_name.strip_prefix(b"refs/tags/") {
+        let mut prefixed = Vec::with_capacity(b"refs/".len() + tag.len());
+        prefixed.extend_from_slice(b"refs/");
+        prefixed.extend_from_slice(tag);
+        if !reference_name_exists(repo, refs, tag) && !reference_name_exists(repo, refs, &prefixed)
+        {
+            return tag.to_vec();
+        }
+        let mut with_tags = Vec::with_capacity(b"tags/".len() + tag.len());
+        with_tags.extend_from_slice(b"tags/");
+        with_tags.extend_from_slice(tag);
+        if !reference_name_exists(repo, refs, &with_tags) {
+            return with_tags;
+        }
+    }
+    full_name.to_vec()
+}
+
+fn peel_name_rev_tip(
+    repo: &gix::Repository,
+    id: ObjectId,
+) -> Result<(Option<ObjectId>, i64, bool)> {
+    let mut current = id;
+    let mut deref = false;
+    let mut taggerdate = None;
+    loop {
+        let object = repo.find_object(current)?;
+        match object.kind {
+            gix::objs::Kind::Tag => {
+                let tag = object.try_into_tag()?;
+                let date = tag
+                    .tagger()?
+                    .and_then(|signature| signature.time().ok())
+                    .map_or(0, |time| time.seconds);
+                current = tag.target_id()?.detach();
+                deref = true;
+                taggerdate = Some(date);
+            }
+            gix::objs::Kind::Commit => {
+                let commit_time = object.try_into_commit()?.time()?.seconds;
+                break Ok((Some(current), taggerdate.unwrap_or(commit_time), deref));
+            }
+            gix::objs::Kind::Tree | gix::objs::Kind::Blob => {
+                break Ok((None, taggerdate.unwrap_or(0), deref));
+            }
+        }
+    }
+}
+
+fn graft_file_exists(repo: &gix::Repository) -> bool {
+    let git_dir = repo.git_dir().join("info/grafts");
+    let common_dir = repo.common_dir().join("info/grafts");
+    std::fs::metadata(&git_dir).is_ok_and(|metadata| metadata.is_file())
+        || (common_dir != git_dir
+            && std::fs::metadata(&common_dir).is_ok_and(|metadata| metadata.is_file()))
+}
+
+fn describe_contains_result(repo: &gix::Repository, rev: &[u8]) -> Result<(i64, Vec<u8>, Vec<u8>)> {
+    if graft_file_exists(repo) {
+        return Err(log_err(
+            "grafts are not supported by the describe fast path",
+        ));
+    }
+    let mut collected_refs = None;
+    if revision_needs_ref_check(rev) {
+        let refs = collect_ref_names(repo)?;
+        if revision_resolves_ambiguously(repo, rev, &refs) {
+            return Err(log_err("ambiguous revision name"));
+        }
+        collected_refs = Some(refs);
+    }
+    let spec = gix::bstr::BString::from(rev.to_vec());
+    let rev_id = repo.rev_parse_single(gix::bstr::BStr::new(&spec))?.detach();
+    let target = repo
+        .find_object(rev_id)?
+        .peel_to_kind(gix::objs::Kind::Commit)?
+        .id;
+    let mut tags = Vec::new();
+    for reference in repo.references()?.tags()? {
+        let mut reference = reference?;
+        let full_name = reference.name().as_bstr().to_vec();
+        let direct_id = reference.try_id().map(gix::Id::detach);
+        let id = match direct_id {
+            Some(id) => id,
+            None => reference.follow_to_object()?.detach(),
+        };
+        tags.push((full_name, id));
+    }
+    if tags.is_empty() {
+        let stderr = format!("fatal: cannot describe '{target}'\n").into_bytes();
+        return Ok((128, Vec::new(), stderr));
+    }
+    tags.sort_by(|left, right| left.0.cmp(&right.0));
+    let refs = match collected_refs {
+        Some(refs) => refs,
+        None => collect_ref_names(repo)?,
+    };
+    let mut tips = Vec::with_capacity(tags.len());
+    for (full_name, id) in tags {
+        let (commit_id, taggerdate, deref) = peel_name_rev_tip(repo, id)?;
+        let short_name = shorten_tag_name(repo, &full_name, &refs);
+        tips.push(TagTip {
+            full_name,
+            short_name,
+            commit_id,
+            taggerdate,
+            deref,
+        });
+    }
+    tips.sort_by(|left, right| {
+        left.taggerdate
+            .cmp(&right.taggerdate)
+            .then_with(|| left.full_name.cmp(&right.full_name))
+    });
+    let mut context = NameRevContext::new(repo, target)?;
+    let mut names = HashMap::new();
+    for tip in tips {
+        if let Some(commit_id) = tip.commit_id {
+            name_rev(
+                &mut context,
+                &mut names,
+                commit_id,
+                &tip.short_name,
+                tip.taggerdate,
+                true,
+                tip.deref,
+            )?;
+        }
+    }
+    if let Some(name) = names.get(&target) {
+        let mut stdout = rev_name(name);
+        stdout.push(b'\n');
+        Ok((0, stdout, Vec::new()))
+    } else {
+        let stderr = format!("fatal: cannot describe '{target}'\n").into_bytes();
+        Ok((128, Vec::new(), stderr))
+    }
+}
+
+/// Return `(STATUS STDOUT STDERR)` for `describe --contains REV` in REPO.
+#[defun]
+fn describe_contains<'e>(env: &'e Env, repo: &RepositoryHandle, rev: Vec<u8>) -> Result<Value<'e>> {
+    let (status, stdout, stderr) = describe_contains_result(&repo.repo, &rev)?;
+    let values = vec![
+        status.into_lisp(env)?,
+        stdout.into_lisp(env)?,
+        stderr.into_lisp(env)?,
+    ];
+    env.list(&values)
 }
 
 fn config_key_bytes(section: &[u8], subsection: Option<&[u8]>, variable: &[u8]) -> Vec<u8> {
