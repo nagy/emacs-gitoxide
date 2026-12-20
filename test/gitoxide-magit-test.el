@@ -661,6 +661,21 @@
               (should (equal (gitoxide-magit--around-process-git
                               fallback nil "rev-parse" "HEAD")
                              '(:fallback (nil "rev-parse" "HEAD")))))
+            (let ((process-environment
+                   (append '("GIT_CONFIG_SYSTEM=/tmp/system-gitconfig"
+                             "GIT_CONFIG_NOSYSTEM=1"
+                             "GIT_CONFIG_GLOBAL=/tmp/global-gitconfig"
+                             "GIT_CONFIG_COUNT=1"
+                             "GIT_CONFIG_KEY_0=log.showSignature"
+                             "GIT_CONFIG_VALUE_0=false")
+                           process-environment)))
+              (should-not (gitoxide-magit--unsafe-environment-p))
+              (should (gitoxide-magit--usable-p)))
+            (let ((process-environment
+                   (cons "GIT_CONFIG_PARAMETERS='log.showSignature=false'"
+                         process-environment)))
+              (should (gitoxide-magit--unsafe-environment-p))
+              (should-not (gitoxide-magit--usable-p)))
             (write-region "Proper <proper@example.com> Test <test@example.com>\n"
                           nil (expand-file-name ".mailmap" dir) nil 'quiet)
             (should (equal (gitoxide-magit--around-process-git

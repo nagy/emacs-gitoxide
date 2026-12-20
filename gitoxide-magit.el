@@ -100,10 +100,6 @@ Set to 0 to disable command memoization."
     "GIT_CEILING_DIRECTORIES"
     "GIT_DISCOVERY_ACROSS_FILESYSTEM"
     "GIT_CONFIG"
-    "GIT_CONFIG_GLOBAL"
-    "GIT_CONFIG_SYSTEM"
-    "GIT_CONFIG_NOSYSTEM"
-    "GIT_CONFIG_COUNT"
     "GIT_CONFIG_PARAMETERS"
     "GIT_SHALLOW_FILE"
     "GIT_REPLACE_REF_BASE"
@@ -165,10 +161,8 @@ Set to 0 to disable command memoization."
   "Return non-nil when the process environment could change Git output."
   (or (cl-some
        (lambda (entry)
-         (let ((key (gitoxide-magit--environment-entry-key entry)))
-           (or (member key gitoxide-magit--unsafe-environment-variables)
-               (string-prefix-p "GIT_CONFIG_KEY_" key)
-               (string-prefix-p "GIT_CONFIG_VALUE_" key))))
+         (member (gitoxide-magit--environment-entry-key entry)
+                 gitoxide-magit--unsafe-environment-variables))
        process-environment)
       (and (boundp 'magit-git-environment)
            (cl-some
