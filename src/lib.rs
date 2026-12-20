@@ -1593,6 +1593,28 @@ fn append_literal(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+fn log_commit_id(repo: &gix::Repository, id: ObjectId) -> Result<ObjectId> {
+    Ok(repo
+        .find_object(id)?
+        .peel_to_kind(gix::objs::Kind::Commit)?
+        .id)
+}
+
+fn log_revision(repo: &gix::Repository, spec: &[u8]) -> Result<(ObjectId, Option<ObjectId>)> {
+    use gix::revision::plumbing::Spec;
+
+    match repo.rev_parse(gix::bstr::BStr::new(spec))?.detach() {
+        Spec::Include(id) => Ok((log_commit_id(repo, id)?, None)),
+        Spec::Range { from, to } => {
+            Ok((log_commit_id(repo, to)?, Some(log_commit_id(repo, from)?)))
+        }
+        Spec::Exclude(_)
+        | Spec::Merge { .. }
+        | Spec::IncludeOnlyParents(_)
+        | Spec::ExcludeParents(_) => Err(log_err("unsupported log revision specification")),
+    }
+}
+
 fn format_commit(
     repo: &gix::Repository,
     cached: &CachedCommit,
@@ -1703,15 +1725,7 @@ fn log(
         None => usize::MAX,
     };
     let spec = rev.as_deref().unwrap_or(b"HEAD");
-    let id = repo
-        .repo
-        .rev_parse_single(gix::bstr::BStr::new(spec))?
-        .detach();
-    let tip = repo
-        .repo
-        .find_object(id)?
-        .peel_to_kind(gix::objs::Kind::Commit)?
-        .id;
+    let (tip, hidden) = log_revision(&repo.repo, spec)?;
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
@@ -1722,6 +1736,9 @@ fn log(
     };
     let mut out = Vec::new();
     if no_walk.is_not_nil() {
+        if hidden.is_some() {
+            return Err(log_err("--no-walk is not supported with revision ranges"));
+        }
         if max_count > 0 {
             let commit = cached_commit_data(&repo.repo, tip)?;
             format_commit(&repo.repo, &commit, &tokens, decorations.as_ref(), &mut out)?;
@@ -1731,7 +1748,10 @@ fn log(
     if max_count == 0 {
         return Ok(out);
     }
-    let walk = build_walk(&repo.repo, tip, "newest-first", false)?;
+    let mut walk = build_walk(&repo.repo, tip, "newest-first", false)?;
+    if let Some(hidden) = hidden {
+        walk = walk.hide([hidden])?;
+    }
     for (count, info) in walk.enumerate() {
         if count >= max_count {
             break;

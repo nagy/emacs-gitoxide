@@ -249,6 +249,45 @@
       (should-not (gitoxide-magit-test--invoke
                    (append globals '("status" "--porcelain")))))))
 
+(ert-deftest gitoxide-magit-test-log-ranges ()
+  "Serve two-dot revision ranges in logs through the module."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false"
+                      "-c" "color.diff=false"
+                      "-c" "diff.noPrefix=false")))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (gitoxide-test--git dir "checkout" "-q" "feature")
+      (gitoxide-test--write-file (expand-file-name "feature-side.txt" dir)
+                                 "feature side\n")
+      (gitoxide-test--git dir "add" ".")
+      (let ((gitoxide-test--date "1700000300 +0000"))
+        (gitoxide-test--git dir "commit" "-m" "feature side\n"))
+      (let ((feature (gitoxide-test--git-line dir "rev-parse" "HEAD")))
+        (gitoxide-test--git dir "checkout" "-q" "main")
+        (gitoxide-test--git dir "config" "remote.origin.url" ".")
+        (gitoxide-test--git dir "config" "remote.origin.fetch"
+                            "+refs/heads/*:refs/remotes/origin/*")
+        (gitoxide-test--git dir "update-ref" "refs/remotes/origin/main"
+                            feature)
+        (gitoxide-test--git dir "config" "branch.main.remote" "origin")
+        (gitoxide-test--git dir "config" "branch.main.merge"
+                            "refs/heads/main")
+        (dolist (rev '("feature..main" "main..feature"
+                       "..@{upstream}" "@{upstream}.."))
+          (let ((args (append globals (list "log" "--format=%h %s"
+                                           rev "--"))))
+            (let ((result (gitoxide-magit-test--invoke args)))
+              (should result)
+              (should (equal (plist-get result :stdout)
+                             (gitoxide-magit-test--git-bytes
+                              dir "log" "--format=%h %s" rev "--"))))))))))
+
 (ert-deftest gitoxide-magit-test-branch-related ()
   "Compare branch --merged and --contains output with Git."
   (gitoxide-test-with-repo fixture
