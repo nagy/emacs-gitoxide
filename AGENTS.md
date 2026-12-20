@@ -67,7 +67,9 @@ with `pcase`, serves simple queries, `branch --merged`/`--contains`,
 `describe --contains`, `name-rev`, `config --list -z` and supported log
 formats through the module, and falls back to external Git on unsupported
 shapes, untrusted non-zero status or stderr, remote directories, mailmaps or
-module failures.  Module-detected `describe --contains`, `name-rev` and
+module failures.  Unmatched command shapes log an external-fallback message;
+the allow list in `gitoxide-magit--match` marks known shapes that fall back
+silently.  Module-detected `describe --contains`, `name-rev` and
 unresolved `rev-parse --verify`/`--short` failures are trusted results served
 without fallback.  `config --list -z` emits resolved includes like Git.
 Successful command results and trusted failures are memoized during Magit

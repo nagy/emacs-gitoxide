@@ -178,6 +178,38 @@
         (should result)
         (should (equal (plist-get result :stdout) "other\n"))))))
 
+(ert-deftest gitoxide-magit-test-unmatched-command-logs ()
+  "Log unmatched command shapes before external fallback."
+  (let ((messages nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest arguments)
+                 (push (apply #'format format-string arguments) messages))))
+      (should-not (gitoxide-magit--match '("status" "--porcelain"))))
+    (should (= 1 (length messages)))
+    (should (string-match-p "status" (car messages)))))
+
+(ert-deftest gitoxide-magit-test-dispatch-error-logs ()
+  "Log dispatch errors before external fallback."
+  (let ((messages nil)
+        (fallback (lambda (&rest args) (list :fallback args))))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest arguments)
+                 (push (apply #'format format-string arguments) messages)))
+              ((symbol-function 'magit-process-git-arguments)
+               (lambda (args &optional _async) (flatten-tree args)))
+              ((symbol-function 'gitoxide-magit--match)
+               (lambda (_) (lambda () (error "Boom"))))
+              ((symbol-function 'gitoxide-magit--usable-p)
+               (lambda () t))
+              ((symbol-function 'gitoxide-magit--supported-destination-p)
+               #'null))
+      (should (equal
+               (gitoxide-magit--around-process-git
+                fallback nil "rev-parse" "HEAD")
+               '(:fallback (nil "rev-parse" "HEAD")))))
+    (should (= 1 (length messages)))
+    (should (string-match-p "Boom" (car messages)))))
+
 (ert-deftest gitoxide-magit-test-log-shapes ()
   "Compare supported log format shapes byte-for-byte with Git."
   (gitoxide-test-with-repo fixture

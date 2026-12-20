@@ -60,11 +60,6 @@
   :group 'gitoxide
   :prefix "gitoxide-magit-")
 
-(defcustom gitoxide-magit-debug nil
-  "Whether to report gitoxide dispatch errors before falling back."
-  :type 'boolean
-  :group 'gitoxide-magit)
-
 (defcustom gitoxide-magit-cache-size 256
   "Maximum number of memoized command results.
 Set to 0 to disable command memoization."
@@ -564,83 +559,111 @@ Serve unresolved revisions as trusted failures."
        (t nil)))))
 
 (defun gitoxide-magit--match (effective-args)
-  "Return a handler for EFFECTIVE-ARGS, or nil to fall back."
+  "Return a handler for EFFECTIVE-ARGS, or nil to fall back.
+Log unmatched command shapes before falling back."
   (when-let* ((split (gitoxide-magit--split-global-arguments effective-args))
               (command (car split))
               (rest (cadr split)))
     (when (gitoxide-magit--known-overrides-p (caddr split))
       (when-let* ((handler
                    (pcase (cons command rest)
-        (`("log" . ,log-args)
-       (lambda ()
-         (when-let* ((output (gitoxide-magit--log log-args)))
-           (gitoxide-magit--ok output))))
-      (`("describe" "--contains" ,rev)
-       (when (and (stringp rev) (not (string-prefix-p "-" rev)))
-         (lambda ()
-           (gitoxide-magit--describe-contains rev))))
-      (`("name-rev" . ,name-rev-args)
-       (when-let* ((parsed (gitoxide-magit--parse-name-rev-args name-rev-args)))
-         (lambda ()
-           (gitoxide-magit--name-rev
-            (plist-get parsed :rev)
-            (plist-get parsed :refs)
-            (plist-get parsed :anchored)))))
-      (`("branch" "--merged" ,rev)
-       (when (and (stringp rev) (not (string-prefix-p "-" rev)))
-         (lambda ()
-           (when-let* ((output (gitoxide-magit--branch-related "merged" rev)))
-             (gitoxide-magit--ok output)))))
-      (`("branch" "--contains" ,rev)
-       (when (and (stringp rev) (not (string-prefix-p "-" rev)))
-         (lambda ()
-           (when-let* ((output (gitoxide-magit--branch-related "contains" rev)))
-             (gitoxide-magit--ok output)))))
-      ('("rev-parse" "--show-toplevel")
-       (lambda ()
-         (when-let* ((workdir (gitoxide-magit--workdir)))
-           (gitoxide-magit--ok (concat workdir "\n")))))
-      ('("rev-parse" "--show-cdup")
-       (lambda ()
-         (when-let* ((cdup (gitoxide-magit--cdup)))
-           (gitoxide-magit--ok cdup))))
-      ('("rev-parse" "--is-bare-repository")
-       (lambda ()
-         (gitoxide-magit--ok
-          (if (gitoxide-repository-bare (gitoxide-magit--repository))
-              "true\n"
-            "false\n"))))
-      (`("rev-parse" "--short" ,spec)
-       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
-         (lambda () (gitoxide-magit--rev-parse-result spec t))))
-      (`("rev-parse" "--verify" ,spec)
-       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
-         (lambda () (gitoxide-magit--rev-parse-result spec nil))))
-      (`("rev-parse" ,spec)
-       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
-         (lambda () (gitoxide-magit--ok (gitoxide-magit--rev-parse-spec spec)))))
-      ('("symbolic-ref" "--short" "HEAD")
-       (lambda ()
-         (when-let* ((output (gitoxide-magit--symbolic-ref-short-head)))
-           (gitoxide-magit--ok output))))
-      (`("cat-file" "-t" ,spec)
-       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
-         (lambda () (gitoxide-magit--ok (gitoxide-magit--cat-file-type spec)))))
-      (`("rev-list" "-1" "--parents" ,spec)
-       (when (and (stringp spec) (not (string-prefix-p "-" spec)))
-         (lambda ()
-           (unless (gitoxide-repository-shallow (gitoxide-magit--repository))
-             (gitoxide-magit--ok (gitoxide-magit--rev-list-parents spec))))))
-      (`("for-each-ref" "--format=%(refname)" ,pattern)
-       (when (gitoxide-magit--for-each-ref-pattern-p pattern)
-         (lambda ()
-           (gitoxide-magit--ok
-            (gitoxide-magit--for-each-ref-refname pattern)))))
-      ('("config" "--list" "-z")
-       (lambda ()
-         (gitoxide-magit--ok
-          (gitoxide-magit--config-list (caddr split)))))
-        (_ nil))))
+                     ;; Implemented read-only commands.
+                     (`("log" . ,log-args)
+                      (lambda ()
+                        (when-let* ((output (gitoxide-magit--log log-args)))
+                          (gitoxide-magit--ok output))))
+                     (`("describe" "--contains" ,rev)
+                      (when (and (stringp rev) (not (string-prefix-p "-" rev)))
+                        (lambda ()
+                          (gitoxide-magit--describe-contains rev))))
+                     (`("name-rev" . ,name-rev-args)
+                      (when-let* ((parsed
+                                   (gitoxide-magit--parse-name-rev-args
+                                    name-rev-args)))
+                        (lambda ()
+                          (gitoxide-magit--name-rev
+                           (plist-get parsed :rev)
+                           (plist-get parsed :refs)
+                           (plist-get parsed :anchored)))))
+                     (`("branch" "--merged" ,rev)
+                      (when (and (stringp rev) (not (string-prefix-p "-" rev)))
+                        (lambda ()
+                          (when-let* ((output
+                                       (gitoxide-magit--branch-related
+                                        "merged" rev)))
+                            (gitoxide-magit--ok output)))))
+                     (`("branch" "--contains" ,rev)
+                      (when (and (stringp rev) (not (string-prefix-p "-" rev)))
+                        (lambda ()
+                          (when-let* ((output
+                                       (gitoxide-magit--branch-related
+                                        "contains" rev)))
+                            (gitoxide-magit--ok output)))))
+                     ('("rev-parse" "--show-toplevel")
+                      (lambda ()
+                        (when-let* ((workdir (gitoxide-magit--workdir)))
+                          (gitoxide-magit--ok (concat workdir "\n")))))
+                     ('("rev-parse" "--show-cdup")
+                      (lambda ()
+                        (when-let* ((cdup (gitoxide-magit--cdup)))
+                          (gitoxide-magit--ok cdup))))
+                     ('("rev-parse" "--is-bare-repository")
+                      (lambda ()
+                        (gitoxide-magit--ok
+                         (if (gitoxide-repository-bare
+                              (gitoxide-magit--repository))
+                             "true\n"
+                           "false\n"))))
+                     (`("rev-parse" "--short" ,spec)
+                      (when (and (stringp spec)
+                                 (not (string-prefix-p "-" spec)))
+                        (lambda ()
+                          (gitoxide-magit--rev-parse-result spec t))))
+                     (`("rev-parse" "--verify" ,spec)
+                      (when (and (stringp spec)
+                                 (not (string-prefix-p "-" spec)))
+                        (lambda ()
+                          (gitoxide-magit--rev-parse-result spec nil))))
+                     (`("rev-parse" ,spec)
+                      (when (and (stringp spec)
+                                 (not (string-prefix-p "-" spec)))
+                        (lambda ()
+                          (gitoxide-magit--ok
+                           (gitoxide-magit--rev-parse-spec spec)))))
+                     ('("symbolic-ref" "--short" "HEAD")
+                      (lambda ()
+                        (when-let* ((output
+                                     (gitoxide-magit--symbolic-ref-short-head)))
+                          (gitoxide-magit--ok output))))
+                     (`("cat-file" "-t" ,spec)
+                      (when (and (stringp spec)
+                                 (not (string-prefix-p "-" spec)))
+                        (lambda ()
+                          (gitoxide-magit--ok
+                           (gitoxide-magit--cat-file-type spec)))))
+                     (`("rev-list" "-1" "--parents" ,spec)
+                      (when (and (stringp spec)
+                                 (not (string-prefix-p "-" spec)))
+                        (lambda ()
+                          (unless (gitoxide-repository-shallow
+                                   (gitoxide-magit--repository))
+                            (gitoxide-magit--ok
+                             (gitoxide-magit--rev-list-parents spec))))))
+                     (`("for-each-ref" "--format=%(refname)" ,pattern)
+                      (when (gitoxide-magit--for-each-ref-pattern-p pattern)
+                        (lambda ()
+                          (gitoxide-magit--ok
+                           (gitoxide-magit--for-each-ref-refname pattern)))))
+                     ('("config" "--list" "-z")
+                      (lambda ()
+                        (gitoxide-magit--ok
+                         (gitoxide-magit--config-list (caddr split)))))
+                     ;; Allow list: known external fallbacks served silently.
+                     ;; Fallthrough logs unknown shapes for implementation or allow-listing.
+                     (_
+                      (message "gitoxide-magit: external fallback for %S"
+                               (cons command rest))
+                      nil))))
         (gitoxide-magit--cache-handler effective-args handler)))))
 
 (defun gitoxide-magit--supported-destination-p (destination)
@@ -779,8 +802,7 @@ FUNCTION whenever the call is unsupported or the module fails."
                (condition-case error
                    (funcall handler)
                  (error
-                  (when gitoxide-magit-debug
-                    (message "gitoxide-magit fallback: %S" error))
+                  (message "gitoxide-magit fallback: %S" error)
                   nil))))
           (if (not result)
               (gitoxide-magit--fallback function destination args effective)
