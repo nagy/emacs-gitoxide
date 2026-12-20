@@ -67,8 +67,9 @@ with `pcase`, serves simple queries, `branch --merged`/`--contains`,
 `describe --contains`, `name-rev`, `config --list -z` and supported log
 formats through the module, and falls back to external Git on unsupported
 shapes, untrusted non-zero status or stderr, remote directories, mailmaps or
-module failures.  Module-detected `describe --contains` and `name-rev`
-failures are trusted results served without fallback.
+module failures.  Module-detected `describe --contains`, `name-rev` and
+unresolved `rev-parse --verify`/`--short` failures are trusted results served
+without fallback.  `config --list -z` emits resolved includes like Git.
 Successful command results and trusted failures are memoized during Magit
 refreshes by effective arguments and a module repository state token computed
 once per refresh and covering HEAD, refs, shallow commits, object database,
@@ -83,9 +84,9 @@ refresh.
   repository snapshots.
 - Keep `gitoxide-magit.el` to exact read-only whitelisted shapes with external
   fallback; never intercept commands that can mutate repository state.
-- Keep module-detected negative `describe --contains` and `name-rev`
-  results explicitly trusted and memoized with their status, stdout and
-  stderr.
+- Keep module-detected negative `describe --contains`, `name-rev` and
+  unresolved `rev-parse --verify`/`--short` results explicitly trusted and
+  memoized with their status, stdout and stderr.
 - Keep `gitoxide-core.el` free of type policy: records and `map.el` / `seq.el`
   methods belong in `gitoxide.el`.
 - Keep opaque handles behind user pointers; do not convert whole trees, blobs

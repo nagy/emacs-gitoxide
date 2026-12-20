@@ -786,7 +786,9 @@
         (write-region "[extra]\nkey = value\n" nil extra nil 'quiet)
         (write-region "\n[include]\npath = extra.config\n" nil
                       (expand-file-name ".git/config" dir) t 'quiet)
-        (should-error (gitoxide-magit-test--invoke args))))))
+        (let ((result (gitoxide-magit-test--invoke args)))
+          (should result)
+          (should (equal (plist-get result :stdout) (funcall expected))))))))
 
 (ert-deftest gitoxide-magit-test-rev-parse-failures ()
   "Serve trusted negative rev-parse --verify and --short results."

@@ -2584,15 +2584,6 @@ fn config_list(repo: &RepositoryHandle, overrides: Vec<u8>) -> Result<Vec<u8>> {
         if section.meta().source == gix::config::Source::EnvOverride {
             continue;
         }
-        let section_name_bytes: &[u8] = section.header().name();
-        if section.meta().level > 0
-            || section_name_bytes.eq_ignore_ascii_case(b"include")
-            || section_name_bytes.eq_ignore_ascii_case(b"includeif")
-        {
-            return Err(log_err(
-                "config includes are not supported by the config fast path",
-            ));
-        }
         let section_bytes = section.to_bstring();
         let events = gix::config::parse::Events::from_bytes(&section_bytes, None)
             .map_err(|err| log_err(err.to_string()))?;
