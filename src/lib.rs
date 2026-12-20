@@ -1851,6 +1851,7 @@ struct TagTip {
     short_name: Vec<u8>,
     commit_id: Option<ObjectId>,
     taggerdate: i64,
+    from_tag: bool,
     deref: bool,
 }
 
@@ -2023,7 +2024,7 @@ fn rev_name(name: &RevName) -> Vec<u8> {
     out
 }
 
-fn name_rev(
+fn name_rev_walk(
     context: &mut NameRevContext<'_>,
     names: &mut HashMap<ObjectId, RevName>,
     start: ObjectId,
@@ -2209,6 +2210,124 @@ fn shorten_tag_name(repo: &gix::Repository, full_name: &[u8], refs: &HashSet<Vec
     full_name.to_vec()
 }
 
+fn subpath_matches(path: &[u8], filter: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    loop {
+        if gix::glob::wildmatch(
+            gix::bstr::BStr::new(filter),
+            gix::bstr::BStr::new(&path[offset..]),
+            gix::glob::wildmatch::Mode::empty(),
+        ) {
+            return Some(offset);
+        }
+        let rest = &path[offset..];
+        let slash = rest.iter().position(|byte| *byte == b'/')?;
+        offset += slash + 1;
+    }
+}
+
+fn shorten_name_rev_ref(full_name: &[u8]) -> Vec<u8> {
+    full_name
+        .strip_prefix(b"refs/heads/")
+        .or_else(|| full_name.strip_prefix(b"refs/"))
+        .unwrap_or(full_name)
+        .to_vec()
+}
+
+fn name_rev_ref_matches(full_name: &[u8], pattern: Option<&[u8]>, anchored: bool) -> Result<bool> {
+    let Some(pattern) = pattern else {
+        return Ok(true);
+    };
+    if anchored {
+        if subpath_matches(full_name, b"*/HEAD").is_some() {
+            return Ok(false);
+        }
+        let mut exclude = Vec::with_capacity(pattern.len() + 2);
+        exclude.extend_from_slice(b"*/");
+        exclude.extend_from_slice(pattern);
+        if subpath_matches(full_name, &exclude).is_some() {
+            return Ok(false);
+        }
+    }
+    match subpath_matches(full_name, pattern) {
+        Some(0) => Ok(true),
+        Some(_) => Err(log_err("subpath ref filters are not supported by name-rev")),
+        None => Ok(false),
+    }
+}
+
+fn sort_name_rev_tips(tips: &mut [TagTip]) {
+    tips.sort_by(|left, right| left.full_name.cmp(&right.full_name));
+    tips.sort_by(|left, right| {
+        right
+            .from_tag
+            .cmp(&left.from_tag)
+            .then_with(|| left.taggerdate.cmp(&right.taggerdate))
+    });
+}
+
+fn collect_name_rev_tips(
+    repo: &gix::Repository,
+    pattern: Option<&[u8]>,
+    anchored: bool,
+) -> Result<Vec<TagTip>> {
+    let mut tips = Vec::new();
+    for reference in repo.references()?.all()? {
+        let mut reference = reference?;
+        let full_name = reference.name().as_bstr().to_vec();
+        if !name_rev_ref_matches(&full_name, pattern, anchored)? {
+            continue;
+        }
+        let direct_id = reference.try_id().map(gix::Id::detach);
+        let id = match direct_id {
+            Some(id) => id,
+            None => reference.follow_to_object()?.detach(),
+        };
+        let (commit_id, taggerdate, deref) = peel_name_rev_tip(repo, id)?;
+        let short_name = shorten_name_rev_ref(&full_name);
+        let from_tag = full_name.starts_with(b"refs/tags/");
+        tips.push(TagTip {
+            full_name,
+            short_name,
+            commit_id,
+            taggerdate,
+            from_tag,
+            deref,
+        });
+    }
+    sort_name_rev_tips(&mut tips);
+    Ok(tips)
+}
+
+fn exact_name_rev_ref(
+    repo: &gix::Repository,
+    target: ObjectId,
+    pattern: Option<&[u8]>,
+    anchored: bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut names = Vec::new();
+    for reference in repo.references()?.all()? {
+        let mut reference = reference?;
+        let full_name = reference.name().as_bstr().to_vec();
+        if !name_rev_ref_matches(&full_name, pattern, anchored)? {
+            continue;
+        }
+        let direct_id = reference.try_id().map(gix::Id::detach);
+        let id = match direct_id {
+            Some(id) => id,
+            None => reference.follow_to_object()?.detach(),
+        };
+        if id == target {
+            names.push(full_name);
+        }
+    }
+    match names.len() {
+        0 => Ok(None),
+        1 => Ok(Some(shorten_name_rev_ref(&names[0]))),
+        _ => Err(log_err("multiple refs point at the same object")),
+    }
+}
+
 fn peel_name_rev_tip(
     repo: &gix::Repository,
     id: ObjectId,
@@ -2297,6 +2416,7 @@ fn describe_contains_result(repo: &gix::Repository, rev: &[u8]) -> Result<(i64, 
             short_name,
             commit_id,
             taggerdate,
+            from_tag: true,
             deref,
         });
     }
@@ -2309,13 +2429,13 @@ fn describe_contains_result(repo: &gix::Repository, rev: &[u8]) -> Result<(i64, 
     let mut names = HashMap::new();
     for tip in tips {
         if let Some(commit_id) = tip.commit_id {
-            name_rev(
+            name_rev_walk(
                 &mut context,
                 &mut names,
                 commit_id,
                 &tip.short_name,
                 tip.taggerdate,
-                true,
+                tip.from_tag,
                 tip.deref,
             )?;
         }
@@ -2334,6 +2454,80 @@ fn describe_contains_result(repo: &gix::Repository, rev: &[u8]) -> Result<(i64, 
 #[defun]
 fn describe_contains<'e>(env: &'e Env, repo: &RepositoryHandle, rev: Vec<u8>) -> Result<Value<'e>> {
     let (status, stdout, stderr) = describe_contains_result(&repo.repo, &rev)?;
+    let values = vec![
+        status.into_lisp(env)?,
+        stdout.into_lisp(env)?,
+        stderr.into_lisp(env)?,
+    ];
+    env.list(&values)
+}
+
+fn name_rev_query(
+    repo: &gix::Repository,
+    rev: &[u8],
+    pattern: Option<&[u8]>,
+    anchored: bool,
+) -> Result<(i64, Vec<u8>, Vec<u8>)> {
+    if graft_file_exists(repo) {
+        return Err(log_err(
+            "grafts are not supported by the name-rev fast path",
+        ));
+    }
+    if revision_needs_ref_check(rev) {
+        let refs = collect_ref_names(repo)?;
+        if revision_resolves_ambiguously(repo, rev, &refs) {
+            return Err(log_err("ambiguous revision name"));
+        }
+    }
+    let spec = gix::bstr::BString::from(rev.to_vec());
+    let rev_id = repo.rev_parse_single(gix::bstr::BStr::new(&spec))?.detach();
+    let raw = repo.find_object(rev_id)?;
+    if raw.kind != gix::objs::Kind::Commit {
+        if let Some(short) = exact_name_rev_ref(repo, rev_id, pattern, anchored)? {
+            let mut stdout = short;
+            stdout.push(b'\n');
+            return Ok((0, stdout, Vec::new()));
+        }
+        let stderr = format!("fatal: cannot describe '{rev_id}'\n").into_bytes();
+        return Ok((128, Vec::new(), stderr));
+    }
+    let tips = collect_name_rev_tips(repo, pattern, anchored)?;
+    let mut context = NameRevContext::new(repo, rev_id)?;
+    let mut names = HashMap::new();
+    for tip in tips {
+        if let Some(commit_id) = tip.commit_id {
+            name_rev_walk(
+                &mut context,
+                &mut names,
+                commit_id,
+                &tip.short_name,
+                tip.taggerdate,
+                tip.from_tag,
+                tip.deref,
+            )?;
+        }
+    }
+    if let Some(name) = names.get(&rev_id) {
+        let mut stdout = rev_name(name);
+        stdout.push(b'\n');
+        Ok((0, stdout, Vec::new()))
+    } else {
+        let stderr = format!("fatal: cannot describe '{rev_id}'\n").into_bytes();
+        Ok((128, Vec::new(), stderr))
+    }
+}
+
+/// Return `(STATUS STDOUT STDERR)` for `name-rev --name-only --no-undefined REV`.
+#[defun]
+fn name_rev<'e>(
+    env: &'e Env,
+    repo: &RepositoryHandle,
+    rev: Vec<u8>,
+    refs: Option<Vec<u8>>,
+    anchored: Value<'_>,
+) -> Result<Value<'e>> {
+    let (status, stdout, stderr) =
+        name_rev_query(&repo.repo, &rev, refs.as_deref(), anchored.is_not_nil())?;
     let values = vec![
         status.into_lisp(env)?,
         stdout.into_lisp(env)?,

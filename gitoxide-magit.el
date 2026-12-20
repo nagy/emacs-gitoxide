@@ -41,6 +41,8 @@
                   (repo overrides))
 (declare-function gitoxide-core-describe-contains "ext:gitoxide-core-module"
                   (repo rev))
+(declare-function gitoxide-core-name-rev "ext:gitoxide-core-module"
+                  (repo rev refs anchored))
 (declare-function gitoxide-core-branch-related "ext:gitoxide-core-module"
                   (repo relation rev))
 (declare-function gitoxide-core-repository-state-token "ext:gitoxide-core-module"
@@ -503,6 +505,59 @@ Memoize successful results and results marked trusted."
     (`(,status ,stdout ,stderr)
      (list :status status :stdout stdout :stderr stderr :trusted t))))
 
+(defun gitoxide-magit--name-rev (rev refs anchored)
+  "Return result plist for `name-rev' of REV with REFS and ANCHORED."
+  (pcase (gitoxide-core-name-rev
+          (gitoxide-repository--handle (gitoxide-magit--repository))
+          rev refs anchored)
+    (`(0 ,stdout "") (gitoxide-magit--ok stdout))
+    (`(,status ,stdout ,stderr)
+     (list :status status :stdout stdout :stderr stderr :trusted t))))
+
+(defun gitoxide-magit--parse-name-rev-args (args)
+  "Parse supported Magit `name-rev' ARGS, returning a plist or nil."
+  (let ((name-only nil)
+        (no-undefined nil)
+        (pattern nil)
+        (excludes nil)
+        (rev nil)
+        (ok t))
+    (while (and args ok)
+      (let ((argument (car args)))
+        (cond
+         ((equal argument "--name-only")
+          (if name-only (setq ok nil) (setq name-only t)))
+         ((equal argument "--no-undefined")
+          (if no-undefined (setq ok nil) (setq no-undefined t)))
+         ((and (stringp argument)
+               (string-prefix-p "--refs=" argument))
+          (if pattern
+              (setq ok nil)
+            (setq pattern (substring argument (length "--refs=")))))
+         ((and (stringp argument)
+               (string-prefix-p "--exclude=" argument))
+          (push (substring argument (length "--exclude=")) excludes))
+         ((and (stringp argument)
+               (not (string-prefix-p "-" argument)))
+          (if rev (setq ok nil) (setq rev argument)))
+         (t (setq ok nil))))
+      (setq args (cdr args)))
+    (when (and ok name-only no-undefined rev)
+      (setq excludes (nreverse excludes))
+      (cond
+       ((null pattern)
+        (when (null excludes)
+          (list :rev rev :refs nil :anchored nil)))
+       ((not (string-prefix-p "refs/" pattern))
+        nil)
+       ((null excludes)
+        (list :rev rev :refs pattern :anchored nil))
+       ((and (= (length excludes) 2)
+             (member "*/HEAD" excludes)
+             (member (concat "*/" pattern) excludes))
+        (list :rev rev :refs pattern :anchored t))
+       (t nil)))))
+
 (defun gitoxide-magit--match (effective-args)
   "Return a handler for EFFECTIVE-ARGS, or nil to fall back."
   (when-let* ((split (gitoxide-magit--split-global-arguments effective-args))
@@ -519,6 +574,13 @@ Memoize successful results and results marked trusted."
        (when (and (stringp rev) (not (string-prefix-p "-" rev)))
          (lambda ()
            (gitoxide-magit--describe-contains rev))))
+      (`("name-rev" . ,name-rev-args)
+       (when-let* ((parsed (gitoxide-magit--parse-name-rev-args name-rev-args)))
+         (lambda ()
+           (gitoxide-magit--name-rev
+            (plist-get parsed :rev)
+            (plist-get parsed :refs)
+            (plist-get parsed :anchored)))))
       (`("branch" "--merged" ,rev)
        (when (and (stringp rev) (not (string-prefix-p "-" rev)))
          (lambda ()

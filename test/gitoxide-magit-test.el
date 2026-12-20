@@ -351,6 +351,74 @@
         (should (string-prefix-p "tags/ORIG_HEAD"
                                  (plist-get result :stdout)))))))
 
+(ert-deftest gitoxide-magit-test-name-rev ()
+  "Compare name-rev output with Git across Magit shapes."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (commits (plist-get fixture :commits))
+           (c1 (nth 0 commits))
+           (c2 (nth 1 commits))
+           (c3 (nth 2 commits))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false"
+                      "-c" "color.diff=false"
+                      "-c" "diff.noPrefix=false")))
+      (gitoxide-test--git dir "update-ref" "refs/remotes/origin/main" c2)
+      (gitoxide-test--git dir "symbolic-ref" "refs/remotes/origin/HEAD"
+                          "refs/remotes/origin/main")
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (dolist (case (list
+                     (list nil nil c1)
+                     (list nil nil (substring c2 0 7))
+                     (list "refs/heads/*" t c1)
+                     (list "refs/heads/*" t (substring c2 0 7))
+                     (list "refs/heads/*" nil c1)
+                     (list "refs/heads/*" t c3)
+                     (list "refs/tags/*" t c1)
+                     (list "refs/tags/*" t (substring c2 0 7))
+                     (list "refs/tags/*" t c3)
+                     (list "refs/tags/*" t "v1")
+                     (list nil nil "v1")
+                     (list "refs/remotes/*" t c1)
+                     (list "refs/remotes/*" t c2)
+                     (list "refs/heads/feature" t c1)
+                     (list "refs/tags/v1" t c2)))
+        (pcase-let* ((`(,pattern ,anchored ,rev) case)
+                     (options
+                      (append
+                       (when pattern (list (concat "--refs=" pattern)))
+                       (when (and pattern anchored)
+                         (list "--exclude=*/HEAD"
+                               (concat "--exclude=*/" pattern)))
+                       (list rev)))
+                     (git-args (append '("name-rev" "--name-only"
+                                         "--no-undefined")
+                                       options))
+                     (args (append globals git-args))
+                     (expected (apply #'gitoxide-magit-test--git-result
+                                      dir git-args))
+                     (result (gitoxide-magit-test--invoke args)))
+          (should result)
+          (should (eql (plist-get result :status)
+                       (plist-get expected :status)))
+          (should (equal (plist-get result :stdout)
+                         (plist-get expected :stdout)))
+          (if (zerop (plist-get expected :status))
+              (should (string-empty-p (plist-get result :stderr)))
+            (should (eq (plist-get result :trusted) t))
+            (should (equal (plist-get result :stderr)
+                           (plist-get expected :stderr))))))
+      (gitoxide-test--git dir "update-ref" "refs/remotes/origin/v1"
+                          (plist-get fixture :tag-oid))
+      (should-error
+       (gitoxide-magit-test--invoke
+        (append globals '("name-rev" "--name-only" "--no-undefined"
+                          "v1")))))))
+
 (ert-deftest gitoxide-magit-test-describe-unsupported ()
   "Reject grafts, ambiguous revisions and top-level ref collisions."
   (gitoxide-test-with-repo fixture
