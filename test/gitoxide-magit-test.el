@@ -193,6 +193,8 @@
            (status-format
             "%h%x0c%D%x0c%x0c%aN%x0c%at%x0c%x0c%s"))
       (clrhash gitoxide-magit--repositories)
+      (gitoxide-test--git dir "update-ref" "refs/chart/cache/custom" head)
+      (gitoxide-test--git dir "update-ref" "refs/bugs/custom" head)
       (let ((args `("log" ,(concat "--format=" status-format)
                     "--decorate=full" "-n10" "--use-mailmap"
                     "--no-prefix" "--")))

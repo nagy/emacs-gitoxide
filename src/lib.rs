@@ -1526,10 +1526,7 @@ fn collect_decorations(repo: &gix::Repository) -> Result<HashMap<ObjectId, Vec<V
             || name.starts_with(b"refs/tags/")
             || name == b"refs/stash";
         if !is_displayed {
-            if name.starts_with(b"refs/notes/") {
-                continue;
-            }
-            return Err(log_err("unsupported decoration reference"));
+            continue;
         }
         let id = match reference.target() {
             TargetRef::Object(id) => id.to_owned(),
