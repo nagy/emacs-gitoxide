@@ -788,6 +788,33 @@
                       (expand-file-name ".git/config" dir) t 'quiet)
         (should-error (gitoxide-magit-test--invoke args))))))
 
+(ert-deftest gitoxide-magit-test-rev-parse-failures ()
+  "Serve trusted negative rev-parse --verify and --short results."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true")))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (dolist (args (list (append globals '("rev-parse" "--verify"
+                                             "refs/tags/missing"))
+                          (append globals '("rev-parse" "--verify"
+                                             "0070-0071^{commit}"))
+                          (append globals '("rev-parse" "--short"
+                                             "refs/tags/missing"))))
+        (let* ((expected (apply #'gitoxide-magit-test--git-result
+                                dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (should result)
+          (should (eql (plist-get result :status)
+                       (plist-get expected :status)))
+          (should (equal (plist-get result :stdout)
+                         (plist-get expected :stdout)))
+          (should (equal (plist-get result :stderr)
+                         (plist-get expected :stderr)))
+          (should (eq (plist-get result :trusted) t)))))))
+
 (ert-deftest gitoxide-magit-test-command-cache ()
   "Cache successful results and invalidate on repository state changes."
   (gitoxide-test-with-repo fixture

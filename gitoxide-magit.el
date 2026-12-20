@@ -37,6 +37,7 @@
 (declare-function gitoxide-core-log "ext:gitoxide-core-module"
                   (repo format rev max-count no-walk decorate-full use-mailmap))
 (declare-function gitoxide-core-short-id "ext:gitoxide-core-module" (repo spec))
+(declare-function gitoxide-core-try-rev-parse "ext:gitoxide-core-module" (repo spec))
 (declare-function gitoxide-core-config-list "ext:gitoxide-core-module"
                   (repo overrides))
 (declare-function gitoxide-core-describe-contains "ext:gitoxide-core-module"
@@ -350,12 +351,16 @@ Memoize successful results and results marked trusted."
   (let ((repository (gitoxide-magit--repository)))
     (concat (gitoxide-repository-rev-parse repository spec) "\n")))
 
-(defun gitoxide-magit--rev-parse-short (spec)
-  "Return `rev-parse --short' output for SPEC."
-  (concat
-   (gitoxide-core-short-id (gitoxide-repository--handle (gitoxide-magit--repository))
-                           spec)
-   "\n"))
+(defun gitoxide-magit--rev-parse-result (spec short)
+  "Return a result plist for `rev-parse' SPEC, abbreviating when SHORT.
+Serve unresolved revisions as trusted failures."
+  (let* ((handle (gitoxide-repository--handle (gitoxide-magit--repository)))
+         (oid (gitoxide-core-try-rev-parse handle spec)))
+    (if oid
+        (gitoxide-magit--ok
+         (concat (if short (gitoxide-core-short-id handle oid) oid) "\n"))
+      (list :status 128 :stdout ""
+            :stderr "fatal: Needed a single revision\n" :trusted t))))
 
 (defun gitoxide-magit--symbolic-ref-short-head ()
   "Return `symbolic-ref --short HEAD' output, or nil on failure."
@@ -607,10 +612,10 @@ Memoize successful results and results marked trusted."
             "false\n"))))
       (`("rev-parse" "--short" ,spec)
        (when (and (stringp spec) (not (string-prefix-p "-" spec)))
-         (lambda () (gitoxide-magit--ok (gitoxide-magit--rev-parse-short spec)))))
+         (lambda () (gitoxide-magit--rev-parse-result spec t))))
       (`("rev-parse" "--verify" ,spec)
        (when (and (stringp spec) (not (string-prefix-p "-" spec)))
-         (lambda () (gitoxide-magit--ok (gitoxide-magit--rev-parse-spec spec)))))
+         (lambda () (gitoxide-magit--rev-parse-result spec nil))))
       (`("rev-parse" ,spec)
        (when (and (stringp spec) (not (string-prefix-p "-" spec)))
          (lambda () (gitoxide-magit--ok (gitoxide-magit--rev-parse-spec spec)))))

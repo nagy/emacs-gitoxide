@@ -26,6 +26,7 @@
 (declare-function gitoxide-core-head-detached-p "ext:gitoxide-core-module" (repo))
 (declare-function gitoxide-core-head-unborn-p "ext:gitoxide-core-module" (repo))
 (declare-function gitoxide-core-rev-parse "ext:gitoxide-core-module" (repo spec))
+(declare-function gitoxide-core-try-rev-parse "ext:gitoxide-core-module" (repo spec))
 (declare-function gitoxide-core-object-kind "ext:gitoxide-core-module" (repo oid))
 (declare-function gitoxide-core-peel-commit "ext:gitoxide-core-module" (repo oid))
 (declare-function gitoxide-core-peel-tree "ext:gitoxide-core-module" (repo oid))
@@ -91,6 +92,16 @@
                          (expand-file-name "dir" dir))))
         (should (equal (gitoxide-core-repository-git-dir discovered)
                        (gitoxide-core-repository-git-dir repo)))))))
+
+(ert-deftest gitoxide-core-test-try-rev-parse ()
+  "Resolve revisions and return nil for missing or invalid ones."
+  (gitoxide-test-with-repo fixture
+    (let* ((repo (gitoxide-core-open (plist-get fixture :dir)))
+           (head (plist-get fixture :head)))
+      (should (equal (gitoxide-core-try-rev-parse repo "HEAD") head))
+      (should-not (gitoxide-core-try-rev-parse repo "refs/tags/missing"))
+      (should-not (gitoxide-core-try-rev-parse
+                   repo "0070-0071^{commit}")))))
 
 (ert-deftest gitoxide-core-test-refs ()
   "Enumerate references, including a prefix filter."

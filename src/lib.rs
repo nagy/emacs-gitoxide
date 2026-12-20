@@ -533,6 +533,17 @@ fn rev_parse(repo: &RepositoryHandle, spec: Vec<u8>) -> Result<String> {
     Ok(id.detach().to_string())
 }
 
+/// Resolve revision specification SPEC, returning nil when it cannot be resolved.
+#[defun]
+fn try_rev_parse(repo: &RepositoryHandle, spec: Vec<u8>) -> Result<Option<String>> {
+    let spec = gix::bstr::BString::from(spec);
+    match repo.repo.rev_parse_single(gix::bstr::BStr::new(&spec)) {
+        Ok(id) => Ok(Some(id.detach().to_string())),
+        Err(err) if err.is_validation() || err.is_not_found() => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Resolve revision specification SPEC and return its abbreviated object id.
 #[defun]
 fn short_id(repo: &RepositoryHandle, spec: Vec<u8>) -> Result<String> {
