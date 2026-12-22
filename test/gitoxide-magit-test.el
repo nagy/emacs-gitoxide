@@ -91,6 +91,16 @@
       (when (file-exists-p stderr-file)
         (delete-file stderr-file)))))
 
+(defun gitoxide-magit-test--assert-result (result expected)
+  "Assert module RESULT matches external Git EXPECTED."
+  (should result)
+  (should (eql (plist-get result :status)
+               (plist-get expected :status)))
+  (should (equal (plist-get result :stdout)
+                 (plist-get expected :stdout)))
+  (should (equal (plist-get result :stderr)
+                 (plist-get expected :stderr))))
+
 (ert-deftest gitoxide-magit-test-match-and-handlers ()
   "Match supported read-only shapes and compare output with Git."
   (gitoxide-test-with-repo fixture
@@ -930,6 +940,426 @@
         (should (gitoxide-magit--uncacheable-argument-p argument)))
       (dolist (argument '("HEAD" "HEAD~1" "HEAD^{commit}" "main"))
         (should-not (gitoxide-magit--uncacheable-argument-p argument))))))
+
+(ert-deftest gitoxide-magit-test-config-get-all ()
+  "Compare config --get-all --include output with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false"
+                      "-c" "color.diff=false"
+                      "-c" "diff.noPrefix=false")))
+      (gitoxide-test--git dir "config" "remote.origin.url" "first")
+      (gitoxide-test--git dir "config" "--add" "remote.origin.url" "second")
+      (gitoxide-test--git dir "config" "branch.dev.remote" "origin")
+      (gitoxide-test--git dir "config" "status.showUntrackedFiles" "all")
+      (let ((extra (expand-file-name ".git/extra.config" dir)))
+        (write-region "[branch \"inc\"]\n remote = upstream\n"
+                      nil extra nil 'quiet)
+        (write-region "\n[include]\n path = extra.config\n"
+                      nil (expand-file-name ".git/config" dir) t 'quiet))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (let ((queries
+             (list
+              '("config" "--local" "-z" "--get-all" "--include"
+                "remote.origin.url")
+              '("config" "--local" "-z" "--get-all" "--include"
+                "remote.nil.url")
+              '("config" "--local" "-z" "--get-all" "--include"
+                "branch.dev.remote")
+              '("config" "--local" "-z" "--get-all" "--include"
+                "branch.master.remote")
+              '("config" "-z" "--get-all" "--include"
+                "status.showUntrackedFiles")
+              '("config" "--local" "-z" "--get-all" "--include"
+                "branch.inc.remote")
+              '("config" "--local" "-z" "--get-all" "--include"
+                "log.showSignature")
+              '("config" "-z" "--get-all" "--include"
+                "log.showSignature")
+              '("config" "-z" "--get-all" "--include"
+                "branch.dev.remote"))))
+        (dolist (query queries)
+          (let* ((args (append globals query))
+                 (expected (apply #'gitoxide-magit-test--git-result dir args))
+                 (result (gitoxide-magit-test--invoke args)))
+            (gitoxide-magit-test--assert-result result expected)
+            (when (eql (plist-get expected :status) 1)
+              (should (eq (plist-get result :trusted) t)))))
+      (let* ((key (propertize "remote.origin.url" 'face 'bold))
+             (args (append globals
+                           (list "config" "--local" "-z" "--get-all"
+                                 "--include" key)))
+             (expected (apply #'gitoxide-magit-test--git-result
+                              dir (append globals
+                                          '("config" "--local" "-z" "--get-all"
+                                            "--include" "remote.origin.url"))))
+             (result (gitoxide-magit-test--invoke args)))
+        (gitoxide-magit-test--assert-result result expected))
+      (let* ((args (append globals
+                           '("config" "--local" "-z" "--get-all"
+                             "--include" "remote.nil.url")))
+             (before (plist-get (gitoxide-magit-cache-stats) :hits)))
+        (should (gitoxide-magit-test--invoke args))
+        (should (> (plist-get (gitoxide-magit-cache-stats) :hits) before)))
+      (dolist (key '("bad key.val" "foo.123"))
+        (should-not (gitoxide-magit-test--invoke
+                     (append globals
+                             (list "config" "-z" "--get-all"
+                                   "--include" key)))))
+      (let* ((args (append globals
+                           '("config" "--local" "-z" "--get-all"
+                             "--include" "foo..bar")))
+             (expected (apply #'gitoxide-magit-test--git-result dir args))
+             (result (gitoxide-magit-test--invoke args)))
+        (gitoxide-magit-test--assert-result result expected))))))
+
+(ert-deftest gitoxide-magit-test-symbolic-ref-full ()
+  "Compare symbolic-ref output and failures with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (head (plist-get fixture :head))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true")))
+      (gitoxide-test--git dir "update-ref" "refs/remotes/origin/main" head)
+      (gitoxide-test--git dir "symbolic-ref" "refs/remotes/origin/HEAD"
+                          "refs/remotes/origin/main")
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (gitoxide-test--git dir "symbolic-ref" "refs/remotes/origin/dangling"
+                          "refs/remotes/origin/missing")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/alias"
+                          "refs/heads/main")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/alias2"
+                          "refs/heads/alias")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/b1"
+                          "refs/heads/missing")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/b2"
+                          "refs/heads/b1")
+      (dolist (reference '("refs/remotes/origin/HEAD"
+                           "refs/remotes/origin/dangling"
+                           "refs/remotes/upstream/HEAD"
+                           "refs/heads/main"
+                           "refs/heads/alias"
+                           "refs/heads/alias2"
+                           "refs/heads/b2"))
+        (let* ((args (append globals (list "symbolic-ref" reference)))
+               (expected (apply #'gitoxide-magit-test--git-result dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (gitoxide-magit-test--assert-result result expected)
+          (when (/= (plist-get expected :status) 0)
+            (should (eq (plist-get result :trusted) t)))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals '("symbolic-ref" "bad..name")))))))
+
+(ert-deftest gitoxide-magit-test-rev-parse-verify-ref ()
+  "Compare rev-parse --verify ref modes with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (head (plist-get fixture :head))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true")))
+      (gitoxide-test--git dir "config" "remote.origin.url" ".")
+      (gitoxide-test--git dir "config" "remote.origin.fetch"
+                          "+refs/heads/*:refs/remotes/origin/*")
+      (gitoxide-test--git dir "update-ref" "refs/remotes/origin/main" head)
+      (gitoxide-test--git dir "config" "branch.main.remote" "origin")
+      (gitoxide-test--git dir "config" "branch.main.merge"
+                          "refs/heads/main")
+      (gitoxide-test--git dir "symbolic-ref" "refs/remotes/origin/HEAD"
+                          "refs/remotes/origin/main")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/alias"
+                          "refs/heads/main")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/alias2"
+                          "refs/heads/alias")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/b1"
+                          "refs/heads/missing")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/b2"
+                          "refs/heads/b1")
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (dolist (query (list
+                      '("rev-parse" "--verify" "--abbrev-ref"
+                        "main@{upstream}")
+                      '("rev-parse" "--verify" "--abbrev-ref" "HEAD")
+                      '("rev-parse" "--verify" "--abbrev-ref" "main")
+                      '("rev-parse" "--verify" "--abbrev-ref" "v1")
+                      '("rev-parse" "--verify" "--symbolic-full-name"
+                        "main@{upstream}")
+                      '("rev-parse" "--verify" "--symbolic-full-name"
+                        "HEAD")
+                      '("rev-parse" "--verify" "--symbolic-full-name"
+                        "main")
+                      '("rev-parse" "--verify" "--symbolic-full-name"
+                        "refs/tags/v1")
+                      '("rev-parse" "--verify" "--symbolic-full-name"
+                        "refs/remotes/origin/HEAD")
+                      '("rev-parse" "--verify" "--abbrev-ref"
+                        "refs/remotes/origin/HEAD")
+                      '("rev-parse" "--verify" "--symbolic-full-name"
+                        "refs/heads/alias2")
+                      '("rev-parse" "--verify" "--abbrev-ref"
+                        "refs/heads/alias2")
+                      '("rev-parse" "--verify" "--symbolic-full-name"
+                        "Head")
+                      '("rev-parse" "--verify" "--abbrev-ref" "missing")))
+        (let* ((args (append globals query))
+               (expected (apply #'gitoxide-magit-test--git-result dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (gitoxide-magit-test--assert-result result expected)
+          (when (/= (plist-get expected :status) 0)
+            (should (eq (plist-get result :trusted) t)))))
+      (gitoxide-test--git dir "branch" "no-upstream")
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals
+                           '("rev-parse" "--verify" "--abbrev-ref"
+                             "no-upstream@{upstream}"))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals
+                           '("rev-parse" "--verify" "--symbolic-full-name"
+                             "HEAD~0"))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals
+                           '("rev-parse" "--verify" "--symbolic-full-name"
+                             "refs/heads/b2"))))
+      (gitoxide-test--git dir "checkout" "-q" "--detach" "HEAD")
+      (dolist (flag '("--abbrev-ref" "--symbolic-full-name"))
+        (let* ((args (append globals
+                             (list "rev-parse" "--verify" flag "HEAD")))
+               (expected (apply #'gitoxide-magit-test--git-result dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (gitoxide-magit-test--assert-result result expected))))))
+
+(ert-deftest gitoxide-magit-test-merge-base-is-ancestor ()
+  "Compare merge-base --is-ancestor statuses with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true")))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (dolist (pair '( ("feature" "HEAD") ("HEAD" "feature")
+                       ("HEAD" "HEAD") ("v1" "HEAD")))
+        (let* ((args (append globals
+                             (list "merge-base" "--is-ancestor"
+                                   (car pair) (cadr pair))))
+               (expected (apply #'gitoxide-magit-test--git-result dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (gitoxide-magit-test--assert-result result expected)
+          (should (eq (plist-get result :trusted) t))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals
+                           '("merge-base" "--is-ancestor" "missing" "HEAD")))))))
+
+(ert-deftest gitoxide-magit-test-ls-files-error-unmatch ()
+  "Compare ls-files --error-unmatch output and errors with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (alpha (expand-file-name "alpha.txt" dir))
+           (notes (expand-file-name "notes.txt" dir))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true")))
+      (write-region "new\n" nil notes nil 'quiet)
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (dolist (path (list alpha notes "notes.txt" "alpha.txt"))
+        (let* ((args (append globals
+                             (list "ls-files" "--error-unmatch" "--" path)))
+               (expected (apply #'gitoxide-magit-test--git-result dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (gitoxide-magit-test--assert-result result expected)
+          (when (/= (plist-get expected :status) 0)
+            (should (eq (plist-get result :trusted) t)))))
+      (let ((args (append globals
+                          (list "ls-files" "--error-unmatch" "--" notes))))
+        (gitoxide-test--git dir "add" "notes.txt")
+        (let ((result (gitoxide-magit-test--invoke args)))
+          (should (= (plist-get result :status) 0))
+          (should (equal (plist-get result :stdout) "notes.txt\n"))))
+      (let ((subdir (expand-file-name "dir" dir)))
+        (dolist (path (list alpha "beta.txt"))
+          (let* ((args (append globals
+                               (list "ls-files" "--error-unmatch" "--" path)))
+                 (default-directory subdir)
+                 (expected (apply #'gitoxide-magit-test--git-result
+                                  subdir args))
+                 (result (gitoxide-magit-test--invoke args)))
+            (gitoxide-magit-test--assert-result result expected))))
+      (let ((tab-name "tab\tname.txt")
+            (utf8-name (unibyte-string ?c ?a ?f #xc3 #xa9 ?. ?t ?x ?t)))
+        (write-region "tab\n" nil (expand-file-name tab-name dir) nil 'quiet)
+        (write-region "utf8\n" nil (expand-file-name utf8-name dir) nil 'quiet)
+        (gitoxide-test--git dir "add" ".")
+        (make-symbolic-link "dir" (expand-file-name "link" dir))
+        (dolist (path (list "link/beta.txt"
+                            (expand-file-name "link/beta.txt" dir)
+                            "alpha.txt/"))
+          (let* ((args (append globals
+                               (list "ls-files" "--error-unmatch" "--" path)))
+                 (expected (apply #'gitoxide-magit-test--git-result dir args))
+                 (result (gitoxide-magit-test--invoke args)))
+            (gitoxide-magit-test--assert-result result expected)))
+        (dolist (path (list tab-name utf8-name))
+          (let* ((args (append globals
+                               (list "ls-files" "--error-unmatch" "--" path)))
+                 (expected (apply #'gitoxide-magit-test--git-result dir args))
+                 (result (gitoxide-magit-test--invoke args)))
+            (gitoxide-magit-test--assert-result result expected)))
+        (gitoxide-test--git dir "config" "core.quotePath" "false")
+        (let* ((args (append globals
+                             (list "ls-files" "--error-unmatch" "--"
+                                   utf8-name)))
+               (expected (apply #'gitoxide-magit-test--git-result dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (gitoxide-magit-test--assert-result result expected))
+        (gitoxide-test--git dir "config" "--unset" "core.quotePath")
+        (should-not (gitoxide-magit-test--invoke
+                     '("ls-files" "--error-unmatch" "--" "*.txt")))
+        (should-not (gitoxide-magit-test--invoke
+                     (append globals '("ls-files" "--error-unmatch" "--"
+                                       "dir/"))))))))
+
+(ert-deftest gitoxide-magit-test-describe-long-tags ()
+  "Compare describe --long --tags output with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (c1 (nth 0 (plist-get fixture :commits)))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true")))
+      (let ((gitoxide-test--date "1700000050 +0000"))
+        (gitoxide-test--git dir "tag" "-a" "volder" "-m" "older"
+                            (nth 1 (plist-get fixture :commits))))
+      (gitoxide-test--git dir "tag" "v1-light"
+                          (nth 1 (plist-get fixture :commits)))
+      (gitoxide-test--git dir "tag" "atag" c1)
+      (gitoxide-test--git dir "tag" "ztag" c1)
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (dolist (query (list
+                      '("describe" "--long" "--tags")
+                      '("describe" "--long" "--tags" "main")
+                      (list "describe" "--long" "--tags" c1)))
+        (let* ((args (append globals query))
+               (expected (apply #'gitoxide-magit-test--git-result dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (gitoxide-magit-test--assert-result result expected)
+          (when (/= (plist-get expected :status) 0)
+            (should (eq (plist-get result :trusted) t)))))
+      (gitoxide-test--git dir "tag" "-d" "v1" "light" "volder" "v1-light"
+                          "atag" "ztag")
+      (let* ((args (append globals '("describe" "--long" "--tags")))
+             (expected (apply #'gitoxide-magit-test--git-result dir args))
+             (result (gitoxide-magit-test--invoke args)))
+        (gitoxide-magit-test--assert-result result expected)
+        (should (eq (plist-get result :trusted) t))))))
+
+(ert-deftest gitoxide-magit-test-worktree-list ()
+  "Compare worktree list --porcelain -z output with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((root (plist-get fixture :root))
+           (dir (plist-get fixture :dir))
+           (linked (expand-file-name "linked" root))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"))
+           (args (append globals '("worktree" "list" "--porcelain" "-z"))))
+      (gitoxide-test--git dir "worktree" "add" "-q" "-b" "other" linked)
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (let* ((expected (apply #'gitoxide-magit-test--git-bytes dir args))
+             (result (gitoxide-magit-test--invoke args)))
+        (should result)
+        (should (equal (plist-get result :stdout) expected)))
+      (gitoxide-test--git dir "worktree" "lock" "--reason" "busy" linked)
+      (let* ((expected (apply #'gitoxide-magit-test--git-bytes dir args))
+             (result (gitoxide-magit-test--invoke args)))
+        (should result)
+        (should (equal (plist-get result :stdout) expected)))
+      (gitoxide-test--git linked "checkout" "-q" "--detach" "HEAD")
+      (let* ((expected (apply #'gitoxide-magit-test--git-bytes dir args))
+             (result (gitoxide-magit-test--invoke args)))
+        (should result)
+        (should (equal (plist-get result :stdout) expected)))
+      (let ((linked2 (expand-file-name "linked2" root)))
+        (gitoxide-test--git dir "worktree" "add" "-q" "-b" "other2" linked2)
+        (let* ((expected (apply #'gitoxide-magit-test--git-bytes dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (should result)
+          (should (equal (plist-get result :stdout) expected))))
+      (let ((bare (expand-file-name "bare" root))
+            (empty (expand-file-name "empty" root)))
+        (make-directory bare)
+        (make-directory empty)
+        (gitoxide-test--git bare "init" "-q" "--bare")
+        (gitoxide-test--git empty "init" "-q" "-b" "main")
+        (dolist (directory (list bare empty))
+          (let ((default-directory directory))
+            (clrhash gitoxide-magit--repositories)
+            (let* ((expected (apply #'gitoxide-magit-test--git-bytes
+                                    directory args))
+                   (result (gitoxide-magit-test--invoke args)))
+              (should result)
+              (should (equal (plist-get result :stdout) expected)))))))))
+
+(ert-deftest gitoxide-magit-test-reflog-stash ()
+  "Compare stash reflog output with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"))
+           (args (append globals
+                         '("reflog"
+                           "--format=%gd%x00%aN%x00%at%x00%gs"
+                           "refs/stash"))))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (should-not (gitoxide-magit-test--invoke args))
+      (gitoxide-test--write-file (expand-file-name "alpha.txt" dir)
+                                 "changed\n")
+      (gitoxide-test--git dir "stash" "push" "-q" "-m" "stash one")
+      (let* ((expected (apply #'gitoxide-magit-test--git-bytes dir args))
+             (result (gitoxide-magit-test--invoke args)))
+        (should result)
+        (should (equal (plist-get result :stdout) expected)))
+      (gitoxide-test--write-file (expand-file-name "alpha.txt" dir)
+                                 "changed twice\n")
+      (gitoxide-test--git dir "stash" "push" "-q" "-m" "stash two")
+      (let* ((expected (apply #'gitoxide-magit-test--git-bytes dir args))
+             (result (gitoxide-magit-test--invoke args)))
+        (should result)
+        (should (equal (plist-get result :stdout) expected)))
+      (write-region "Proper <proper@example.com> Test <test@example.com>\n"
+                    nil (expand-file-name ".mailmap" dir) nil 'quiet)
+      (should-not (gitoxide-magit-test--invoke args)))))
+
+(ert-deftest gitoxide-magit-test-allowlist ()
+  "Serve known unsupported shapes silently through external fallback."
+  (dolist (args (list
+                 '("diff" "--ita-visible-in-index" "--cached"
+                   "--no-ext-diff" "--ignore-submodules=none" "--no-prefix" "--")
+                 '("diff" "--ita-visible-in-index" "--no-ext-diff"
+                   "--ignore-submodules=none" "--no-prefix" "--")
+                 '("show" "--ita-visible-in-index" "-p" "--format="
+                   "--no-prefix" "--numstat" "--stat" "--no-ext-diff"
+                   "master^{commit}" "--")
+                 '("status" "-z" "--porcelain" "--untracked-files=normal" "--")
+                 '("update-index" "--refresh")))
+    (let ((messages nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format-string &rest arguments)
+                   (push (apply #'format format-string arguments) messages))))
+        (should-not (gitoxide-magit--match args)))
+      (should-not messages))))
 
 (provide 'gitoxide-magit-test)
 ;;; gitoxide-magit-test.el ends here

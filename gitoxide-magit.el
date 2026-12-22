@@ -40,6 +40,22 @@
 (declare-function gitoxide-core-try-rev-parse "ext:gitoxide-core-module" (repo spec))
 (declare-function gitoxide-core-config-list "ext:gitoxide-core-module"
                   (repo overrides))
+(declare-function gitoxide-core-config-get-all "ext:gitoxide-core-module"
+                  (repo key local overrides))
+(declare-function gitoxide-core-symbolic-ref "ext:gitoxide-core-module"
+                  (repo ref))
+(declare-function gitoxide-core-rev-parse-verify-ref "ext:gitoxide-core-module"
+                  (repo spec abbrev))
+(declare-function gitoxide-core-merge-base-is-ancestor "ext:gitoxide-core-module"
+                  (repo ancestor descendant))
+(declare-function gitoxide-core-ls-files-error-unmatch "ext:gitoxide-core-module"
+                  (repo path cwd))
+(declare-function gitoxide-core-describe-long-tags "ext:gitoxide-core-module"
+                  (repo rev))
+(declare-function gitoxide-core-worktree-list-porcelain "ext:gitoxide-core-module"
+                  (repo))
+(declare-function gitoxide-core-reflog-stash "ext:gitoxide-core-module"
+                  (repo))
 (declare-function gitoxide-core-describe-contains "ext:gitoxide-core-module"
                   (repo rev))
 (declare-function gitoxide-core-name-rev "ext:gitoxide-core-module"
@@ -324,6 +340,89 @@ Memoize successful results and results marked trusted."
   "Return a successful module result with STDOUT."
   (list :status 0 :stdout stdout :stderr ""))
 
+(defun gitoxide-magit--module-result (result)
+  "Convert module RESULT triple to a result plist, or nil to fall back."
+  (pcase result
+    (`(-1 "" "") nil)
+    (`(,status ,stdout ,stderr)
+     (when (and (integerp status)
+                (>= status 0)
+                (stringp stdout)
+                (stringp stderr))
+       (append (list :status status :stdout stdout :stderr stderr)
+               (when (or (/= status 0)
+                         (not (string-empty-p stderr)))
+                 '(:trusted t)))))))
+
+(defun gitoxide-magit--config-get-all (key local overrides)
+  "Return config --get-all output for KEY.
+LOCAL restricts to local config; OVERRIDES are command-line config values."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository)))
+    (gitoxide-magit--module-result
+     (gitoxide-core-config-get-all
+      handle key local (mapconcat #'identity overrides "\0")))))
+
+(defun gitoxide-magit--config-list (overrides)
+  "Return `config --list -z' output for OVERRIDES."
+  (gitoxide-core-config-list
+   (gitoxide-repository--handle (gitoxide-magit--repository))
+   (mapconcat #'identity overrides "\0")))
+
+(defun gitoxide-magit--symbolic-ref (reference)
+  "Return `symbolic-ref REFERENCE' result through the module."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository)))
+    (gitoxide-magit--module-result
+     (gitoxide-core-symbolic-ref handle reference))))
+
+(defun gitoxide-magit--rev-parse-verify-ref (spec abbrev)
+  "Return `rev-parse --verify' ref result for SPEC.
+ABBREV selects `--abbrev-ref' over `--symbolic-full-name'."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository)))
+    (gitoxide-magit--module-result
+     (gitoxide-core-rev-parse-verify-ref handle spec abbrev))))
+
+(defun gitoxide-magit--merge-base-is-ancestor (ancestor descendant)
+  "Return `merge-base --is-ancestor ANCESTOR DESCENDANT' result, or nil."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository))
+         (status (gitoxide-core-merge-base-is-ancestor
+                  handle ancestor descendant)))
+    (when (and (integerp status) (memq status '(0 1)))
+      (list :status status :stdout "" :stderr "" :trusted t))))
+
+(defun gitoxide-magit--ls-files-error-unmatch (path)
+  "Return `ls-files --error-unmatch -- PATH' result, or nil."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository)))
+    (gitoxide-magit--module-result
+     (gitoxide-core-ls-files-error-unmatch
+      handle path (expand-file-name default-directory)))))
+
+(defun gitoxide-magit--describe-long-tags (rev)
+  "Return `describe --long --tags [REV]' result, or nil."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository)))
+    (gitoxide-magit--module-result
+     (gitoxide-core-describe-long-tags handle rev))))
+
+(defun gitoxide-magit--worktree-list-porcelain ()
+  "Return `worktree list --porcelain -z' output, or nil."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository)))
+    (when-let* ((output (gitoxide-core-worktree-list-porcelain handle)))
+      (gitoxide-magit--ok output))))
+
+(defun gitoxide-magit--reflog-stash ()
+  "Return the Magit stash reflog output, or nil."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository)))
+    (when-let* ((output (gitoxide-core-reflog-stash handle)))
+      (gitoxide-magit--ok output))))
+
+
 (defun gitoxide-magit--workdir ()
   "Return the current repository's worktree path, or nil."
   (gitoxide-repository-workdir (gitoxide-magit--repository)))
@@ -484,11 +583,6 @@ Serve unresolved revisions as trusted failures."
      (plist-get parsed :decorate-full)
      (plist-get parsed :use-mailmap))))
 
-(defun gitoxide-magit--config-list (overrides)
-  "Return `config --list -z' output for OVERRIDES."
-  (gitoxide-core-config-list
-   (gitoxide-repository--handle (gitoxide-magit--repository))
-   (mapconcat #'identity overrides "\0")))
 
 (defun gitoxide-magit--branch-related (relation rev)
   "Return branch listing for RELATION and REV, or nil when unsupported."
@@ -576,6 +670,13 @@ Log unmatched command shapes before falling back."
                       (when (and (stringp rev) (not (string-prefix-p "-" rev)))
                         (lambda ()
                           (gitoxide-magit--describe-contains rev))))
+                     ('("describe" "--long" "--tags")
+                      (lambda ()
+                        (gitoxide-magit--describe-long-tags nil)))
+                     (`("describe" "--long" "--tags" ,rev)
+                      (when (and (stringp rev) (not (string-prefix-p "-" rev)))
+                        (lambda ()
+                          (gitoxide-magit--describe-long-tags rev))))
                      (`("name-rev" . ,name-rev-args)
                       (when-let* ((parsed
                                    (gitoxide-magit--parse-name-rev-args
@@ -619,6 +720,16 @@ Log unmatched command shapes before falling back."
                                  (not (string-prefix-p "-" spec)))
                         (lambda ()
                           (gitoxide-magit--rev-parse-result spec t))))
+                     (`("rev-parse" "--verify" "--abbrev-ref" ,spec)
+                      (when (and (stringp spec)
+                                 (not (string-prefix-p "-" spec)))
+                        (lambda ()
+                          (gitoxide-magit--rev-parse-verify-ref spec t))))
+                     (`("rev-parse" "--verify" "--symbolic-full-name" ,spec)
+                      (when (and (stringp spec)
+                                 (not (string-prefix-p "-" spec)))
+                        (lambda ()
+                          (gitoxide-magit--rev-parse-verify-ref spec nil))))
                      (`("rev-parse" "--verify" ,spec)
                       (when (and (stringp spec)
                                  (not (string-prefix-p "-" spec)))
@@ -635,6 +746,24 @@ Log unmatched command shapes before falling back."
                         (when-let* ((output
                                      (gitoxide-magit--symbolic-ref-short-head)))
                           (gitoxide-magit--ok output))))
+                     (`("symbolic-ref" ,reference)
+                      (when (and (stringp reference)
+                                 (not (string-prefix-p "-" reference)))
+                        (lambda ()
+                          (gitoxide-magit--symbolic-ref reference))))
+                     (`("merge-base" "--is-ancestor" ,ancestor ,descendant)
+                      (when (and (stringp ancestor)
+                                 (stringp descendant)
+                                 (not (string-prefix-p "-" ancestor))
+                                 (not (string-prefix-p "-" descendant)))
+                        (lambda ()
+                          (gitoxide-magit--merge-base-is-ancestor
+                           ancestor descendant))))
+                     (`("ls-files" "--error-unmatch" "--" ,path)
+                      (when (and (stringp path)
+                                 (member "--literal-pathspecs" effective-args))
+                        (lambda ()
+                          (gitoxide-magit--ls-files-error-unmatch path))))
                      (`("cat-file" "-t" ,spec)
                       (when (and (stringp spec)
                                  (not (string-prefix-p "-" spec)))
@@ -658,7 +787,38 @@ Log unmatched command shapes before falling back."
                       (lambda ()
                         (gitoxide-magit--ok
                          (gitoxide-magit--config-list (caddr split)))))
+                     (`("config" "--local" "-z" "--get-all" "--include" ,key)
+                      (when (stringp key)
+                        (lambda ()
+                          (gitoxide-magit--config-get-all
+                           key t (caddr split)))))
+                     (`("config" "-z" "--get-all" "--include" ,key)
+                      (when (stringp key)
+                        (lambda ()
+                          (gitoxide-magit--config-get-all
+                           key nil (caddr split)))))
+                     ('("worktree" "list" "--porcelain" "-z")
+                      (lambda ()
+                        (gitoxide-magit--worktree-list-porcelain)))
+                     ('("reflog" "--format=%gd%x00%aN%x00%at%x00%gs" "refs/stash")
+                      (lambda ()
+                        (gitoxide-magit--reflog-stash)))
                      ;; Allow list: known external fallbacks served silently.
+                     ('("diff" "--ita-visible-in-index" "--cached"
+                               "--no-ext-diff" "--ignore-submodules=none"
+                               "--no-prefix" "--")
+                      nil)
+                     ('("diff" "--ita-visible-in-index" "--no-ext-diff"
+                               "--ignore-submodules=none" "--no-prefix" "--")
+                      nil)
+                     (`("show" "--ita-visible-in-index" "-p" "--format="
+                               "--no-prefix" "--numstat" "--stat"
+                               "--no-ext-diff" ,rev "--")
+                      (when (stringp rev) nil))
+                     ('("status" "-z" "--porcelain"
+                                "--untracked-files=normal" "--")
+                      nil)
+                     ('("update-index" "--refresh") nil)
                      ;; Fallthrough logs unknown shapes for implementation or allow-listing.
                      (_
                       (message "gitoxide-magit: external fallback for %S"

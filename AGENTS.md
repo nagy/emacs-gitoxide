@@ -64,21 +64,26 @@ tag lookup rejects lightweight tags with `user-error`.
 `gitoxide-magit.el` adds an optional global minor mode that advises
 `magit-process-git` with `:around`.  It matches exact read-only argv shapes
 with `pcase`, serves simple queries, `branch --merged`/`--contains`,
-`describe --contains`, `name-rev`, `config --list -z` and supported log
-formats through the module, and falls back to external Git on unsupported
-shapes, untrusted non-zero status or stderr, remote directories, mailmaps or
-module failures.  Unmatched command shapes log an external-fallback message;
-the allow list in `gitoxide-magit--match` marks known shapes that fall back
-silently.  Module-detected `describe --contains`, `name-rev` and
-unresolved `rev-parse --verify`/`--short` failures are trusted results served
-without fallback.  `config --list -z` emits resolved includes like Git.
-Successful command results and trusted failures are memoized during Magit
-refreshes by effective arguments and a module repository state token computed
-once per refresh and covering HEAD, refs, shallow commits, object database,
-config and mailmap state.  Negative `describe --contains` results from an
-external fallback are memoized the same way.  The module also keeps a bounded
-immutable commit-object cache and reloads cached repository handles once per
-refresh.
+`describe --contains` and `--long --tags`, `name-rev`,
+`config --list -z` and `config --get-all --include`, `merge-base
+--is-ancestor`, `ls-files --error-unmatch`, `worktree list --porcelain -z`,
+stash `reflog`, full `symbolic-ref`, `rev-parse --verify --abbrev-ref` and
+`--symbolic-full-name`, and supported log formats through the module, and
+falls back to external Git on unsupported shapes, untrusted non-zero status
+or stderr, remote directories, mailmaps or module failures.  Unmatched command
+shapes log an external-fallback message; the allow list in
+`gitoxide-magit--match` marks known shapes that fall back silently, including
+`diff`, `show`, `status` and `update-index --refresh`.  Module-detected
+failures for config, symbolic refs, describe, name-rev, rev-parse, merge-base
+and ls-files are trusted results served without fallback.  `config --list -z`
+and `config --get-all` emit resolved includes like Git.  Successful command
+results and trusted failures are memoized during Magit refreshes by effective
+arguments and a module repository state token computed once per refresh and
+covering HEAD, refs, shallow commits, object database, config, mailmap, index,
+linked-worktree metadata and stash reflog state.  Negative `describe
+--contains` results from an external fallback are memoized the same way.  The
+module also keeps a bounded immutable commit-object cache and reloads cached
+repository handles once per refresh.
 
 ## Rules
 
@@ -86,9 +91,9 @@ refresh.
   repository snapshots.
 - Keep `gitoxide-magit.el` to exact read-only whitelisted shapes with external
   fallback; never intercept commands that can mutate repository state.
-- Keep module-detected negative `describe --contains`, `name-rev` and
-  unresolved `rev-parse --verify`/`--short` results explicitly trusted and
-  memoized with their status, stdout and stderr.
+- Keep module-detected negative results for `describe`, `name-rev`,
+  `rev-parse`, `config`, `symbolic-ref`, `merge-base` and `ls-files`
+  explicitly trusted and memoized with their status, stdout and stderr.
 - Keep `gitoxide-core.el` free of type policy: records and `map.el` / `seq.el`
   methods belong in `gitoxide.el`.
 - Keep opaque handles behind user pointers; do not convert whole trees, blobs
@@ -127,7 +132,8 @@ refresh.
 - A behavior change ships a test in the unit suite.
 - The fixture has three linear commits on `main`, a `feature` branch, an
   annotated tag `v1` and a lightweight tag `light`; merge, shallow, unborn,
-  bare, detached and non-UTF-8-name cases are built inside their tests.
+  bare, detached, worktree, stash, config-include and non-UTF-8-name cases are
+  built inside their tests.
 - Revwalk tests assert bounded access stays lazy through
   `gitoxide-core-revwalk-cached-length`.
 

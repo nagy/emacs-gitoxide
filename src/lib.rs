@@ -123,6 +123,16 @@ fn string_list<'e>(env: &'e Env, strings: &[String]) -> Result<Value<'e>> {
     env.list(&values)
 }
 
+fn triple_value(env: &Env, result: (i64, Vec<u8>, Vec<u8>)) -> Result<Value<'_>> {
+    let (status, stdout, stderr) = result;
+    let values = vec![
+        status.into_lisp(env)?,
+        stdout.into_lisp(env)?,
+        stderr.into_lisp(env)?,
+    ];
+    env.list(&values)
+}
+
 const fn entry_kind_name(kind: gix::objs::tree::EntryKind) -> &'static str {
     use gix::objs::tree::EntryKind;
     match kind {
@@ -466,6 +476,24 @@ fn repository_state_token(repo: &RepositoryHandle) -> Result<String> {
             Err(_) => hash_u64(&mut hash, 0),
         }
     }
+    hash_file_contents(&mut hash, &repo.repo.index_path());
+    if let Ok(worktrees) = repo.repo.worktrees() {
+        hash_u64(&mut hash, worktrees.len() as u64);
+        for worktree in worktrees {
+            let git_dir = worktree.git_dir();
+            hash_bytes(&mut hash, git_dir.as_os_str().as_encoded_bytes());
+            for file in ["gitdir", "HEAD", "locked"] {
+                hash_file_contents(&mut hash, &git_dir.join(file));
+            }
+        }
+    } else {
+        hash_u64(&mut hash, 0);
+    }
+    let common_dir = repo.repo.common_dir();
+    hash_file_contents(&mut hash, &common_dir.join("logs/refs/stash"));
+    if repo.repo.git_dir() != common_dir {
+        hash_file_contents(&mut hash, &repo.repo.git_dir().join("logs/refs/stash"));
+    }
     Ok(format!("{hash:016x}"))
 }
 
@@ -497,6 +525,311 @@ fn repository_shallow_p(repo: &RepositoryHandle) -> Result<bool> {
 #[defun]
 fn repository_state(repo: &RepositoryHandle) -> Result<Option<&'static str>> {
     Ok(repo.repo.state().map(state_name))
+}
+
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn quote_path_bytes(path: &[u8], quote_high_bytes: bool) -> Vec<u8> {
+    let needs_quote = path.iter().any(|byte| {
+        *byte < 0x20
+            || *byte == 0x7f
+            || *byte == b'"'
+            || *byte == b'\\'
+            || (quote_high_bytes && *byte >= 0x80)
+    });
+    if !needs_quote {
+        return path.to_vec();
+    }
+    let mut out = Vec::with_capacity(path.len() + 2);
+    out.push(b'"');
+    for byte in path {
+        match *byte {
+            b'\x07' => out.extend_from_slice(b"\\a"),
+            b'\x08' => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\x0b' => out.extend_from_slice(b"\\v"),
+            b'\x0c' => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            byte if byte < 0x20 || byte == 0x7f || (quote_high_bytes && byte >= 0x80) => {
+                out.push(b'\\');
+                out.push(b'0' + ((byte >> 6) & 7));
+                out.push(b'0' + ((byte >> 3) & 7));
+                out.push(b'0' + (byte & 7));
+            }
+            byte => out.push(byte),
+        }
+    }
+    out.push(b'"');
+    out
+}
+
+fn split_path_components(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn relative_path_bytes(from_dir: &[u8], target: &[u8]) -> Vec<u8> {
+    let from = split_path_components(from_dir);
+    let to = split_path_components(target);
+    let mut common = 0;
+    while common < from.len() && common < to.len() && from[common] == to[common] {
+        common += 1;
+    }
+    let mut out = Vec::new();
+    for _ in common..from.len() {
+        out.extend_from_slice(b"../");
+    }
+    for (index, part) in to[common..].iter().enumerate() {
+        if index > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(part);
+    }
+    if out.is_empty() {
+        out.push(b'.');
+    }
+    out
+}
+
+/// Return `ls-files --error-unmatch -- PATH` result for REPO from CWD.
+///
+/// Return `(-1 "" "")` when the shape needs Git's full pathspec semantics.
+#[defun]
+fn ls_files_error_unmatch<'e>(
+    env: &'e Env,
+    repo: &RepositoryHandle,
+    path: Vec<u8>,
+    cwd: Vec<u8>,
+) -> Result<Value<'e>> {
+    let fallback = (-1, Vec::new(), Vec::new());
+    let Some(workdir) = repo.repo.workdir() else {
+        return triple_value(env, fallback);
+    };
+    let Ok(cwd_path) = path_from_bytes(cwd) else {
+        return triple_value(env, fallback);
+    };
+    let Ok(arg_path) = path_from_bytes(path.clone()) else {
+        return triple_value(env, fallback);
+    };
+    let workdir = normalize_path(workdir);
+    let cwd = normalize_path(&cwd_path);
+    let Ok(cwd_rel) = cwd.strip_prefix(&workdir) else {
+        return triple_value(env, fallback);
+    };
+    let trailing_slash = path.len() > 1 && path.ends_with(b"/");
+    let joined = if arg_path.is_absolute() {
+        arg_path
+    } else {
+        cwd.join(arg_path)
+    };
+    let arg = normalize_path(&joined);
+    let Ok(rel) = arg.strip_prefix(&workdir) else {
+        return triple_value(env, fallback);
+    };
+    if rel.as_os_str().is_empty() {
+        return triple_value(env, fallback);
+    }
+    let Ok(rel_bytes) = path_bytes(rel) else {
+        return triple_value(env, fallback);
+    };
+    let Ok(cwd_rel_bytes) = path_bytes(cwd_rel) else {
+        return triple_value(env, fallback);
+    };
+    let Ok(index) = repo.repo.open_index() else {
+        return triple_value(env, fallback);
+    };
+    if index.is_sparse() {
+        return triple_value(env, fallback);
+    }
+    let target = gix::bstr::BStr::new(&rel_bytes);
+    let mut found = false;
+    let mut conflict = false;
+    let mut has_children = false;
+    for entry in index.entries() {
+        let entry_path = entry.path(&index);
+        let entry_bytes: &[u8] = entry_path.as_ref();
+        if entry_path == target {
+            if entry.stage() == gix::index::entry::Stage::Unconflicted {
+                found = true;
+            } else {
+                conflict = true;
+            }
+        } else if entry_bytes.len() > rel_bytes.len()
+            && entry_bytes.starts_with(&rel_bytes)
+            && entry_bytes[rel_bytes.len()] == b'/'
+        {
+            has_children = true;
+        }
+    }
+    if conflict || has_children {
+        return triple_value(env, fallback);
+    }
+    if found && !trailing_slash {
+        let quote_high_bytes = repo
+            .repo
+            .config_snapshot()
+            .boolean("core.quotepath")
+            .unwrap_or(true);
+        let mut output = quote_path_bytes(
+            &relative_path_bytes(&cwd_rel_bytes, &rel_bytes),
+            quote_high_bytes,
+        );
+        output.push(b'\n');
+        triple_value(env, (0, output, Vec::new()))
+    } else {
+        let mut stderr = b"error: pathspec '".to_vec();
+        stderr.extend_from_slice(&path);
+        stderr.extend_from_slice(
+            b"' did not match any file(s) known to git\nDid you forget to 'git add'?\n",
+        );
+        triple_value(env, (1, Vec::new(), stderr))
+    }
+}
+
+struct WorktreeListEntry {
+    path: Vec<u8>,
+    bare: bool,
+    head: Vec<u8>,
+    branch: Option<Vec<u8>>,
+    locked: Option<Vec<u8>>,
+}
+
+fn worktree_list_entry(
+    repo: &gix::Repository,
+    path: Vec<u8>,
+    locked: Option<Vec<u8>>,
+) -> Result<Option<WorktreeListEntry>> {
+    if repo.is_bare() {
+        return Ok(Some(WorktreeListEntry {
+            path,
+            bare: true,
+            head: Vec::new(),
+            branch: None,
+            locked,
+        }));
+    }
+    let Ok(head) = repo.head() else {
+        return Ok(None);
+    };
+    let branch = head.referent_name().map(|name| bstr_bytes(name.as_bstr()));
+    let head_id = head
+        .id()
+        .map_or_else(|| gix::ObjectId::null(repo.object_hash()), gix::Id::detach);
+    Ok(Some(WorktreeListEntry {
+        path,
+        bare: false,
+        head: head_id.to_string().into_bytes(),
+        branch,
+        locked,
+    }))
+}
+
+/// Return `worktree list --porcelain -z` output for REPO, or nil to fall back.
+#[defun]
+fn worktree_list_porcelain(repo: &RepositoryHandle) -> Result<Option<Vec<u8>>> {
+    let Ok(main) = repo.repo.main_repo() else {
+        return Ok(None);
+    };
+    let main_bare = main.is_bare();
+    let main_path = if main_bare {
+        match path_bytes(main.git_dir()) {
+            Ok(path) => path,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        match main.workdir().map(path_bytes) {
+            Some(Ok(path)) => path,
+            _ => return Ok(None),
+        }
+    };
+    let Some(main_entry) = worktree_list_entry(&main, main_path, None)? else {
+        return Ok(None);
+    };
+    let Ok(proxies) = repo.repo.worktrees() else {
+        return Ok(None);
+    };
+    let mut linked = Vec::new();
+    for proxy in proxies {
+        if proxy.is_prunable() {
+            return Ok(None);
+        }
+        let Ok(base) = proxy.base() else {
+            return Ok(None);
+        };
+        let locked = if proxy.is_locked() {
+            let reason = proxy.lock_reason().map_or_else(Vec::new, Vec::from);
+            Some(reason)
+        } else {
+            None
+        };
+        let Ok(repository) = proxy.into_repo() else {
+            return Ok(None);
+        };
+        let Ok(path) = path_bytes(&base) else {
+            return Ok(None);
+        };
+        let Some(entry) = worktree_list_entry(&repository, path, locked)? else {
+            return Ok(None);
+        };
+        linked.push(entry);
+    }
+    linked.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut entries = Vec::with_capacity(linked.len() + 1);
+    entries.push(main_entry);
+    entries.extend(linked);
+    let mut out = Vec::new();
+    for entry in entries {
+        out.extend_from_slice(b"worktree ");
+        out.extend_from_slice(&entry.path);
+        out.push(0);
+        if entry.bare {
+            out.extend_from_slice(b"bare");
+            out.push(0);
+        } else {
+            out.extend_from_slice(b"HEAD ");
+            out.extend_from_slice(&entry.head);
+            out.push(0);
+            if let Some(branch) = &entry.branch {
+                out.extend_from_slice(b"branch ");
+                out.extend_from_slice(branch);
+                out.push(0);
+            } else {
+                out.extend_from_slice(b"detached");
+                out.push(0);
+            }
+        }
+        if let Some(reason) = entry.locked {
+            out.extend_from_slice(b"locked");
+            if !reason.is_empty() {
+                out.push(b' ');
+                out.extend_from_slice(&reason);
+            }
+            out.push(0);
+        }
+        out.push(0);
+    }
+    Ok(Some(out))
 }
 
 /// Return the full reference name HEAD points to as bytes, or nil when detached.
@@ -550,6 +883,117 @@ fn short_id(repo: &RepositoryHandle, spec: Vec<u8>) -> Result<String> {
     let spec = gix::bstr::BString::from(spec);
     let id = repo.repo.rev_parse_single(gix::bstr::BStr::new(&spec))?;
     Ok(id.shorten()?.to_string())
+}
+
+fn is_symbolic_ref_spec(repo: &gix::Repository, spec: &[u8]) -> bool {
+    if spec == b"HEAD" {
+        return repo.head().is_ok_and(|head| head.referent_name().is_some());
+    }
+    let Ok(full) = gix::refs::FullName::try_from(gix::bstr::BString::from(spec.to_vec())) else {
+        return false;
+    };
+    repo.find_reference(&full)
+        .is_ok_and(|reference| matches!(reference.target(), gix::refs::TargetRef::Symbolic(_)))
+}
+
+fn resolve_ref_chain_for_rev_parse(
+    repo: &gix::Repository,
+    initial: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let mut current = initial.to_vec();
+    for _ in 0..10 {
+        if current == b"HEAD" {
+            let Ok(head) = repo.head() else {
+                return Ok(None);
+            };
+            match head.referent_name() {
+                Some(referent) => {
+                    current = bstr_bytes(referent.as_bstr());
+                }
+                None => return Ok(Some(current)),
+            }
+            continue;
+        }
+        let Ok(full) = gix::refs::FullName::try_from(gix::bstr::BString::from(current.clone()))
+        else {
+            return Ok(None);
+        };
+        match repo.find_reference(&full) {
+            Ok(reference) => match reference.target() {
+                gix::refs::TargetRef::Symbolic(target) => {
+                    current = bstr_bytes(target.as_bstr());
+                }
+                gix::refs::TargetRef::Object(_) => return Ok(Some(current)),
+            },
+            Err(err) if err.is_not_found() => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(None)
+}
+
+/// Return `(STATUS STDOUT STDERR)` for `rev-parse --verify` of a reference.
+///
+/// ABBREV selects `--abbrev-ref` instead of `--symbolic-full-name`.
+#[defun]
+fn rev_parse_verify_ref<'e>(
+    env: &'e Env,
+    repo: &RepositoryHandle,
+    spec: Vec<u8>,
+    abbrev: Value<'_>,
+) -> Result<Value<'e>> {
+    let fallback = (-1, Vec::new(), Vec::new());
+    if !simple_rev_ref_spec(&spec) {
+        return triple_value(env, fallback);
+    }
+    let upstream = spec.ends_with(b"@{upstream}");
+    let needs_refs = revision_needs_ref_check(&spec) || abbrev.is_not_nil();
+    let refs = if needs_refs {
+        let refs = collect_ref_names(&repo.repo)?;
+        if revision_needs_ref_check(&spec)
+            && revision_resolves_ambiguously(&repo.repo, &spec, &refs)
+        {
+            return triple_value(env, fallback);
+        }
+        Some(refs)
+    } else {
+        None
+    };
+    let spec_bstring = gix::bstr::BString::from(spec);
+    let parsed = match repo.repo.rev_parse(gix::bstr::BStr::new(&spec_bstring)) {
+        Ok(parsed) => parsed,
+        Err(_) if upstream || is_symbolic_ref_spec(&repo.repo, &spec_bstring) => {
+            return triple_value(env, fallback);
+        }
+        Err(_) => {
+            return triple_value(
+                env,
+                (
+                    128,
+                    Vec::new(),
+                    b"fatal: Needed a single revision\n".to_vec(),
+                ),
+            );
+        }
+    };
+    let Some(reference) = parsed.first_reference() else {
+        if upstream {
+            return triple_value(env, fallback);
+        }
+        return triple_value(env, (0, Vec::new(), Vec::new()));
+    };
+    let initial = reference.name().as_bstr();
+    let Some(full_name) = resolve_ref_chain_for_rev_parse(&repo.repo, initial)? else {
+        return triple_value(env, fallback);
+    };
+    let mut output = if abbrev.is_not_nil() {
+        let refs = refs.as_ref().expect("reference names were collected");
+        shorten_unambiguous_ref_name(&repo.repo, &full_name, refs)
+    } else {
+        full_name
+    };
+    output.push(b'\n');
+    triple_value(env, (0, output, Vec::new()))
 }
 
 /// Return the kind of object OID in REPO, or nil when it is absent.
@@ -717,6 +1161,123 @@ fn ref_symbolic_target(reference: &ReferenceHandle) -> Result<Option<Vec<u8>>> {
         .fields()?
         .symbolic_target
         .map(|name| bstr_bytes(name.as_bstr())))
+}
+
+/// Return `(STATUS STDOUT STDERR)` for `symbolic-ref NAME` in REPO.
+#[defun]
+fn symbolic_ref<'e>(env: &'e Env, repo: &RepositoryHandle, name: Vec<u8>) -> Result<Value<'e>> {
+    let fallback = (-1, Vec::new(), Vec::new());
+    let error = || {
+        let mut stderr = b"fatal: ref ".to_vec();
+        stderr.extend_from_slice(&name);
+        stderr.extend_from_slice(b" is not a symbolic ref\n");
+        (128, Vec::new(), stderr)
+    };
+    let start_target = if name == b"HEAD" {
+        match repo.repo.head() {
+            Ok(head) => head.referent_name().map(|name| bstr_bytes(name.as_bstr())),
+            Err(_) => return triple_value(env, fallback),
+        }
+    } else {
+        let Ok(full) = gix::refs::FullName::try_from(gix::bstr::BString::from(name.clone())) else {
+            return triple_value(env, fallback);
+        };
+        match repo.repo.find_reference(&full) {
+            Ok(reference) => match reference.target() {
+                gix::refs::TargetRef::Symbolic(target) => Some(bstr_bytes(target.as_bstr())),
+                gix::refs::TargetRef::Object(_) => None,
+            },
+            Err(err) if err.is_not_found() => None,
+            Err(_) => return triple_value(env, fallback),
+        }
+    };
+    let Some(mut target) = start_target else {
+        return triple_value(env, error());
+    };
+    let mut steps = 0;
+    loop {
+        if steps == 10 {
+            return triple_value(env, fallback);
+        }
+        steps += 1;
+        if target == b"HEAD" {
+            match repo.repo.head() {
+                Ok(head) => match head.referent_name() {
+                    Some(referent) => {
+                        target = bstr_bytes(referent.as_bstr());
+                        continue;
+                    }
+                    None => break,
+                },
+                Err(_) => return triple_value(env, fallback),
+            }
+        }
+        let Ok(full) = gix::refs::FullName::try_from(gix::bstr::BString::from(target.clone()))
+        else {
+            return triple_value(env, fallback);
+        };
+        match repo.repo.find_reference(&full) {
+            Ok(reference) => match reference.target() {
+                gix::refs::TargetRef::Symbolic(next) => {
+                    target = bstr_bytes(next.as_bstr());
+                }
+                gix::refs::TargetRef::Object(_) => break,
+            },
+            Err(err) if err.is_not_found() => break,
+            Err(_) => return triple_value(env, fallback),
+        }
+    }
+    target.push(b'\n');
+    triple_value(env, (0, target, Vec::new()))
+}
+
+/// Return `reflog --format=%gd%x00%aN%x00%at%x00%gs refs/stash` output, or nil.
+#[defun]
+fn reflog_stash(repo: &RepositoryHandle) -> Result<Option<Vec<u8>>> {
+    if graft_file_exists(&repo.repo) || has_replace_refs(&repo.repo)? || has_mailmap(&repo.repo) {
+        return Ok(None);
+    }
+    let Ok(name) = gix::refs::FullName::try_from(gix::bstr::BString::from("refs/stash")) else {
+        return Ok(None);
+    };
+    let Ok(reference) = repo.repo.find_reference(&name) else {
+        return Ok(None);
+    };
+    let mut platform = reference.log_iter();
+    let Ok(Some(log)) = platform.rev() else {
+        return Ok(None);
+    };
+    let mut lines = Vec::new();
+    for line in log {
+        let Ok(line) = line else {
+            return Ok(None);
+        };
+        lines.push((line.new_oid, Vec::from(line.message)));
+    }
+    let mut out = Vec::new();
+    for (index, (oid, message)) in lines.into_iter().enumerate() {
+        if oid.is_null() {
+            return Ok(None);
+        }
+        let Ok(commit) = repo.repo.find_commit(oid) else {
+            return Ok(None);
+        };
+        let Ok(author) = commit.author() else {
+            return Ok(None);
+        };
+        let Ok(time) = author.time() else {
+            return Ok(None);
+        };
+        out.extend_from_slice(format!("stash@{{{index}}}").as_bytes());
+        out.push(0);
+        out.extend_from_slice(&bstr_bytes(author.name));
+        out.push(0);
+        out.extend_from_slice(time.seconds.to_string().as_bytes());
+        out.push(0);
+        out.extend_from_slice(&message);
+        out.push(b'\n');
+    }
+    Ok(Some(out))
 }
 
 // Objects
@@ -1857,6 +2418,45 @@ fn branch_related(
     Ok(Some(out))
 }
 
+/// Return 0 or 1 for `merge-base --is-ancestor ANCESTOR DESCENDANT`, or nil to fall back.
+#[defun]
+fn merge_base_is_ancestor(
+    repo: &RepositoryHandle,
+    ancestor: Vec<u8>,
+    descendant: Vec<u8>,
+) -> Result<Option<i64>> {
+    if graft_file_exists(&repo.repo) || repo.repo.is_shallow()? || has_replace_refs(&repo.repo)? {
+        return Ok(None);
+    }
+    let resolve = |rev: &[u8]| -> Result<Option<ObjectId>> {
+        if revision_needs_ref_check(rev) {
+            let refs = collect_ref_names(&repo.repo)?;
+            if revision_resolves_ambiguously(&repo.repo, rev, &refs) {
+                return Ok(None);
+            }
+        }
+        let spec = gix::bstr::BString::from(rev.to_vec());
+        let Ok(id) = repo.repo.rev_parse_single(gix::bstr::BStr::new(&spec)) else {
+            return Ok(None);
+        };
+        let Ok(object) = repo.repo.find_object(id.detach()) else {
+            return Ok(None);
+        };
+        let Ok(commit) = object.peel_to_kind(gix::objs::Kind::Commit) else {
+            return Ok(None);
+        };
+        Ok(Some(commit.id))
+    };
+    let Some(ancestor_id) = resolve(&ancestor)? else {
+        return Ok(None);
+    };
+    let Some(descendant_id) = resolve(&descendant)? else {
+        return Ok(None);
+    };
+    let ancestor = repo.repo.is_ancestor(ancestor_id, descendant_id)?;
+    Ok(Some(i64::from(!ancestor)))
+}
+
 const NAME_REV_MERGE_TRAVERSAL_WEIGHT: u64 = 65_535;
 const NAME_REV_CUTOFF_DATE_SLOP: i64 = 86_400;
 
@@ -2238,6 +2838,82 @@ fn shorten_tag_name(repo: &gix::Repository, full_name: &[u8], refs: &HashSet<Vec
     full_name.to_vec()
 }
 
+fn simple_rev_ref_spec(spec: &[u8]) -> bool {
+    if spec.is_empty() || spec.starts_with(b"-") {
+        return false;
+    }
+    if spec.iter().any(|byte| {
+        matches!(
+            byte,
+            b'~' | b'^' | b':' | b' ' | b'\t' | b'\n' | b'\r' | b'\\'
+        )
+    }) {
+        return false;
+    }
+    if spec.windows(2).any(|window| window == b"..") {
+        return false;
+    }
+    if let Some(prefix) = spec.strip_suffix(b"@{upstream}") {
+        return !prefix.is_empty() && !prefix.windows(2).any(|window| window == b"@{");
+    }
+    !spec.windows(2).any(|window| window == b"@{") && !spec.contains(&b'{')
+}
+
+fn ref_candidate_count(repo: &gix::Repository, refs: &HashSet<Vec<u8>>, candidate: &[u8]) -> usize {
+    let mut found = HashSet::new();
+    for prefix in [
+        b"".as_slice(),
+        b"refs/".as_slice(),
+        b"refs/tags/".as_slice(),
+        b"refs/heads/".as_slice(),
+        b"refs/remotes/".as_slice(),
+    ] {
+        let mut name = Vec::with_capacity(prefix.len() + candidate.len());
+        name.extend_from_slice(prefix);
+        name.extend_from_slice(candidate);
+        if refs.contains(&name)
+            || (!name.starts_with(b"refs/") && top_level_ref_exists(repo, &name))
+        {
+            found.insert(name);
+        }
+    }
+    let mut remote_head = b"refs/remotes/".to_vec();
+    remote_head.extend_from_slice(candidate);
+    remote_head.extend_from_slice(b"/HEAD");
+    if refs.contains(&remote_head) {
+        found.insert(remote_head);
+    }
+    found.len()
+}
+
+fn shorten_unambiguous_ref_name(
+    repo: &gix::Repository,
+    full_name: &[u8],
+    refs: &HashSet<Vec<u8>>,
+) -> Vec<u8> {
+    let mut candidates = Vec::new();
+    if let Some(short) = full_name
+        .strip_prefix(b"refs/heads/")
+        .or_else(|| full_name.strip_prefix(b"refs/tags/"))
+        .or_else(|| full_name.strip_prefix(b"refs/remotes/"))
+    {
+        candidates.push(short.to_vec());
+        if let Some(with_category) = full_name.strip_prefix(b"refs/") {
+            candidates.push(with_category.to_vec());
+        }
+    } else if let Some(short) = full_name.strip_prefix(b"refs/") {
+        candidates.push(short.to_vec());
+    }
+    candidates.push(full_name.to_vec());
+    candidates.dedup();
+    for candidate in candidates {
+        if ref_candidate_count(repo, refs, &candidate) == 1 {
+            return candidate;
+        }
+    }
+    full_name.to_vec()
+}
+
 fn subpath_matches(path: &[u8], filter: &[u8]) -> Option<usize> {
     let mut offset = 0;
     loop {
@@ -2393,6 +3069,96 @@ fn graft_file_exists(repo: &gix::Repository) -> bool {
     std::fs::metadata(&git_dir).is_ok_and(|metadata| metadata.is_file())
         || (common_dir != git_dir
             && std::fs::metadata(&common_dir).is_ok_and(|metadata| metadata.is_file()))
+}
+
+fn has_replace_refs(repo: &gix::Repository) -> Result<bool> {
+    for reference in repo.references()?.all()? {
+        if reference?.name().as_bstr().starts_with(b"refs/replace/") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Return `(STATUS STDOUT STDERR)` for `describe --long --tags [REV]`.
+#[defun]
+fn describe_long_tags<'e>(
+    env: &'e Env,
+    repo: &RepositoryHandle,
+    rev: Option<Vec<u8>>,
+) -> Result<Value<'e>> {
+    let fallback = (-1, Vec::new(), Vec::new());
+    if graft_file_exists(&repo.repo) || repo.repo.is_shallow()? || has_replace_refs(&repo.repo)? {
+        return triple_value(env, fallback);
+    }
+    let mut tag_count = 0_usize;
+    for reference in repo.repo.references()?.tags()? {
+        let reference = reference?;
+        if matches!(reference.target(), gix::refs::TargetRef::Symbolic(_)) {
+            return triple_value(env, fallback);
+        }
+        tag_count += 1;
+    }
+    if tag_count == 0 {
+        return triple_value(
+            env,
+            (
+                128,
+                Vec::new(),
+                b"fatal: No names found, cannot describe anything.\n".to_vec(),
+            ),
+        );
+    }
+    let spec = rev.unwrap_or_else(|| b"HEAD".to_vec());
+    if revision_needs_ref_check(&spec) {
+        let refs = collect_ref_names(&repo.repo)?;
+        if revision_resolves_ambiguously(&repo.repo, &spec, &refs) {
+            return triple_value(env, fallback);
+        }
+    }
+    let spec_bstring = gix::bstr::BString::from(spec);
+    let Ok(rev_id) = repo
+        .repo
+        .rev_parse_single(gix::bstr::BStr::new(&spec_bstring))
+    else {
+        return triple_value(env, fallback);
+    };
+    let Ok(object) = repo.repo.find_object(rev_id.detach()) else {
+        return triple_value(env, fallback);
+    };
+    let Ok(commit) = object.peel_to_kind(gix::objs::Kind::Commit) else {
+        return triple_value(env, fallback);
+    };
+    let Ok(commit) = commit.try_into_commit() else {
+        return triple_value(env, fallback);
+    };
+    let commit_id = commit.id;
+    let mut format = match commit
+        .describe()
+        .names(gix::commit::describe::SelectRef::AllTags)
+        .id_as_fallback(false)
+        .try_format()
+    {
+        Ok(Some(format)) => format,
+        Ok(None) => {
+            let stderr = format!(
+                "fatal: No tags can describe '{commit_id}'.\nTry --always, or create some tags.\n"
+            )
+            .into_bytes();
+            return triple_value(env, (128, Vec::new(), stderr));
+        }
+        Err(_) => return triple_value(env, fallback),
+    };
+    format.long(true);
+    let Some(name) = format.name.as_deref() else {
+        return triple_value(env, fallback);
+    };
+    let mut out = bstr_bytes(name);
+    out.extend_from_slice(format!("-{}-g", format.depth).as_bytes());
+    let hex = format.id.to_string();
+    out.extend_from_slice(&hex.as_bytes()[..format.hex_len.min(hex.len())]);
+    out.push(b'\n');
+    triple_value(env, (0, out, Vec::new()))
 }
 
 fn describe_contains_result(repo: &gix::Repository, rev: &[u8]) -> Result<(i64, Vec<u8>, Vec<u8>)> {
@@ -2578,30 +3344,36 @@ fn config_key_bytes(section: &[u8], subsection: Option<&[u8]>, variable: &[u8]) 
     key
 }
 
-fn push_config_entry(
-    out: &mut Vec<u8>,
+#[derive(Clone)]
+struct ParsedConfigEntry {
+    source: gix::config::Source,
+    key: Vec<u8>,
+    value: Option<Vec<u8>>,
+}
+
+fn push_parsed_config_entry(
+    entries: &mut Vec<ParsedConfigEntry>,
+    source: gix::config::Source,
     section: &[u8],
     subsection: Option<&[u8]>,
     variable: &[u8],
     value: Option<&[u8]>,
 ) {
-    out.extend_from_slice(&config_key_bytes(section, subsection, variable));
-    if let Some(value) = value {
-        out.push(b'\n');
-        out.extend_from_slice(value);
-    }
-    out.push(0);
+    entries.push(ParsedConfigEntry {
+        source,
+        key: config_key_bytes(section, subsection, variable),
+        value: value.map(<[u8]>::to_vec),
+    });
 }
 
-/// Return `config --list -z` output for REPO plus OVERRIDES.
-#[defun]
-fn config_list(repo: &RepositoryHandle, overrides: Vec<u8>) -> Result<Vec<u8>> {
+fn config_entries(repo: &gix::Repository) -> Result<Vec<ParsedConfigEntry>> {
     use gix::config::parse::EventRef;
 
-    let snapshot = repo.repo.config_snapshot();
-    let mut out = Vec::new();
+    let snapshot = repo.config_snapshot();
+    let mut entries = Vec::new();
     for section in snapshot.plumbing().sections() {
-        if section.meta().source == gix::config::Source::EnvOverride {
+        let source = section.meta().source;
+        if source == gix::config::Source::EnvOverride {
             continue;
         }
         let section_bytes = section.to_bstring();
@@ -2637,8 +3409,9 @@ fn config_list(repo: &RepositoryHandle, overrides: Vec<u8>) -> Result<Vec<u8>> {
                 match event {
                     EventRef::SectionValueName(variable) => {
                         if let Some(previous) = key.take() {
-                            push_config_entry(
-                                &mut out,
+                            push_parsed_config_entry(
+                                &mut entries,
+                                source,
                                 section_name,
                                 subsection_name,
                                 &previous,
@@ -2673,8 +3446,9 @@ fn config_list(repo: &RepositoryHandle, overrides: Vec<u8>) -> Result<Vec<u8>> {
                 }
             }
             if let Some(previous) = key {
-                push_config_entry(
-                    &mut out,
+                push_parsed_config_entry(
+                    &mut entries,
+                    source,
                     section_name,
                     subsection_name,
                     &previous,
@@ -2687,27 +3461,145 @@ fn config_list(repo: &RepositoryHandle, overrides: Vec<u8>) -> Result<Vec<u8>> {
             }
         }
     }
+    Ok(entries)
+}
 
-    for override_entry in overrides.split(|byte| *byte == 0) {
-        if override_entry.is_empty() {
-            continue;
-        }
-        let (key_bytes, value_bytes) = match override_entry.split_once_str(b"=") {
-            Some((key, value)) => (key, Some(value)),
-            None => (override_entry, None),
-        };
-        let Some(first_dot) = key_bytes.iter().position(|byte| *byte == b'.') else {
-            return Err(log_err("invalid config override key"));
-        };
-        let section = &key_bytes[..first_dot];
-        let rest = &key_bytes[first_dot + 1..];
-        let Some(last_dot) = rest.iter().rposition(|byte| *byte == b'.') else {
-            push_config_entry(&mut out, section, None, rest, value_bytes);
-            continue;
-        };
+fn add_config_override(entries: &mut Vec<ParsedConfigEntry>, override_entry: &[u8]) -> Result<()> {
+    if override_entry.is_empty() {
+        return Ok(());
+    }
+    let (key_bytes, value_bytes) = match override_entry.split_once_str(b"=") {
+        Some((key, value)) => (key, Some(value)),
+        None => (override_entry, None),
+    };
+    let Some(first_dot) = key_bytes.iter().position(|byte| *byte == b'.') else {
+        return Err(log_err("invalid config override key"));
+    };
+    let section = &key_bytes[..first_dot];
+    let rest = &key_bytes[first_dot + 1..];
+    if let Some(last_dot) = rest.iter().rposition(|byte| *byte == b'.') {
         let subsection = &rest[..last_dot];
         let variable = &rest[last_dot + 1..];
-        push_config_entry(&mut out, section, Some(subsection), variable, value_bytes);
+        push_parsed_config_entry(
+            entries,
+            gix::config::Source::Cli,
+            section,
+            Some(subsection),
+            variable,
+            value_bytes,
+        );
+    } else {
+        push_parsed_config_entry(
+            entries,
+            gix::config::Source::Cli,
+            section,
+            None,
+            rest,
+            value_bytes,
+        );
+    }
+    Ok(())
+}
+
+fn valid_config_section(section: &[u8]) -> bool {
+    !section.is_empty()
+        && section[0].is_ascii_alphabetic()
+        && section
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
+fn valid_config_variable(variable: &[u8]) -> bool {
+    !variable.is_empty()
+        && variable[0].is_ascii_alphabetic()
+        && variable
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
+fn normalize_config_query(key: &[u8]) -> Option<Vec<u8>> {
+    let first_dot = key.iter().position(|byte| *byte == b'.')?;
+    let section = &key[..first_dot];
+    let rest = &key[first_dot + 1..];
+    if !valid_config_section(section) || rest.is_empty() {
+        return None;
+    }
+    if let Some(last_dot) = rest.iter().rposition(|byte| *byte == b'.') {
+        let subsection = &rest[..last_dot];
+        let variable = &rest[last_dot + 1..];
+        if !valid_config_variable(variable)
+            || subsection
+                .iter()
+                .any(|byte| matches!(byte, b'\0' | b'\n' | b'\r'))
+        {
+            return None;
+        }
+        Some(config_key_bytes(section, Some(subsection), variable))
+    } else if valid_config_variable(rest) {
+        Some(config_key_bytes(section, None, rest))
+    } else {
+        None
+    }
+}
+
+/// Return `config --list -z` output for REPO plus OVERRIDES.
+#[defun]
+fn config_list(repo: &RepositoryHandle, overrides: Vec<u8>) -> Result<Vec<u8>> {
+    let mut entries = config_entries(&repo.repo)?;
+    for override_entry in overrides.split(|byte| *byte == 0) {
+        add_config_override(&mut entries, override_entry)?;
+    }
+    let mut out = Vec::new();
+    for entry in entries {
+        out.extend_from_slice(&entry.key);
+        if let Some(value) = entry.value {
+            out.push(b'\n');
+            out.extend_from_slice(&value);
+        }
+        out.push(0);
     }
     Ok(out)
+}
+
+/// Return `(STATUS STDOUT STDERR)` for `config --get-all -z --include KEY`.
+///
+/// `LOCAL_ONLY` restricts the lookup to the local configuration file, ignoring
+/// command-line `OVERRIDES`.  A missing key yields status 1 with empty output.
+#[defun]
+fn config_get_all<'e>(
+    env: &'e Env,
+    repo: &RepositoryHandle,
+    key: Vec<u8>,
+    local_only: Value<'_>,
+    overrides: Vec<u8>,
+) -> Result<Value<'e>> {
+    let Some(query) = normalize_config_query(&key) else {
+        return triple_value(env, (-1, Vec::new(), Vec::new()));
+    };
+    let local_only = local_only.is_not_nil();
+    let mut entries = config_entries(&repo.repo)?;
+    if !local_only {
+        for override_entry in overrides.split(|byte| *byte == 0) {
+            add_config_override(&mut entries, override_entry)?;
+        }
+    }
+    let mut out = Vec::new();
+    let mut found = false;
+    for entry in entries {
+        if local_only && entry.source != gix::config::Source::Local {
+            continue;
+        }
+        if entry.key == query {
+            found = true;
+            if let Some(value) = entry.value {
+                out.extend_from_slice(&value);
+            }
+            out.push(0);
+        }
+    }
+    if found {
+        triple_value(env, (0, out, Vec::new()))
+    } else {
+        triple_value(env, (1, Vec::new(), Vec::new()))
+    }
 }

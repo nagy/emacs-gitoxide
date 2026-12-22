@@ -24,27 +24,30 @@ An optional ~gitoxide-magit.el~ adapter serves selected read-only Magit calls th
 
 ~gitoxide-magit-mode~ is an optional global minor mode that advises
 ~magit-process-git~ with an ~:around~ advice.  It serves a strict whitelist of
-read-only shapes (~rev-parse~, ~symbolic-ref~, ~cat-file~, ~rev-list~,
-~for-each-ref~, ~branch --merged/--contains~, ~describe --contains~,
-~name-rev~, ~config --list -z~ and supported ~log~ formats and two-dot
-revision ranges) and falls back
-to Magit's external Git process for everything else, including untrusted
+read-only shapes (~rev-parse~, including ~--verify --abbrev-ref~ and
+~--verify --symbolic-full-name~; ~symbolic-ref~; ~cat-file~; ~rev-list~;
+~for-each-ref~; ~branch --merged/--contains~; ~describe --contains~ and
+~--long --tags~; ~name-rev~; ~config --list -z~ and
+~config --get-all --include~; ~merge-base --is-ancestor~;
+~ls-files --error-unmatch~; ~worktree list --porcelain -z~; stash ~reflog~;
+and supported ~log~ formats and two-dot revision ranges) and falls back to
+Magit's external Git process for everything else, including untrusted
 failures, local-only directories, unsupported options and mailmap
 repositories.  Unmatched command shapes report an external fallback with
-~message~; add known unsupported shapes to the allow list in
-~gitoxide-magit--match~ to fall back silently.  Module-detected
-~describe --contains~, ~name-rev~ and
-unresolved ~rev-parse --verify~ / ~rev-parse --short~ failures are served and
-cached as trusted results.  ~config --list -z~ emits resolved config includes
-like Git.
+~message~; the allow list in ~gitoxide-magit--match~ marks known unsupported
+~diff~, ~show~, ~status~ and ~update-index --refresh~ shapes so they fall back
+silently.  Module-detected failures for config, symbolic refs, describe,
+name-rev, rev-parse, merge-base and ls-files are served and cached as trusted
+results.  ~config --list -z~ and ~config --get-all~ emit resolved config
+includes like Git.
 
 Successful results and trusted failures are memoized by repository state
 token plus effective arguments.  The token covers HEAD, references, shallow
-boundaries, config and mailmap state, so cached results survive Magit
-refreshes only while their dependencies stay unchanged.  Failed
-~describe --contains~ calls that fell back to external Git are memoized too.
-Immutable commit objects are also cached per repository object store.
-Set ~gitoxide-magit-cache-size~ to 0 to disable command
+boundaries, config, mailmap, index, linked-worktree metadata and stash reflog
+state, so cached results survive Magit refreshes only while their dependencies
+stay unchanged.  Failed ~describe --contains~ calls that fell back to external
+Git are memoized too.  Immutable commit objects are also cached per repository
+object store.  Set ~gitoxide-magit-cache-size~ to 0 to disable command
 memoization, use ~M-x gitoxide-magit-clear-cache~ to clear it, and inspect
 ~gitoxide-magit-cache-stats~ for entry and hit counts.
 
