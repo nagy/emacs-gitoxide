@@ -15,7 +15,7 @@
 (require 'gitoxide)
 (require 'gitoxide-test-helper)
 
-(declare-function gitoxide-core-revwalk-cached-length "ext:gitoxide-core-module" (revwalk))
+(declare-function gitoxide-core-revwalk-cached-length "ext:gitoxide-core" (revwalk))
 
 (ert-deftest gitoxide-test-repository-map-and-seq ()
   "Exercise repository map methods, refs sequence and repository lookups."

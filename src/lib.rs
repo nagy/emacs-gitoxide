@@ -1,10 +1,10 @@
 //! Emacs dynamic module exposing read-only gitoxide repository inspection.
 //!
-//! The Elisp package `gitoxide-core.el` loads the shared object and exposes
-//! these functions as `gitoxide-core-*`. Repositories, refs, commits, trees,
-//! tree entries, blobs, tags and revwalks are opaque user pointers; the
-//! `gitoxide` package wraps them in `cl-defstruct` types and resolves their
-//! fields lazily.
+//! The native dynamic module `gitoxide-core` exposes these functions as
+//! `gitoxide-core-*`; it is loaded as `gitoxide-core.so` from Emacs's
+//! `load-path`. Repositories, refs, commits, trees, tree entries, blobs, tags
+//! and revwalks are opaque user pointers; the `gitoxide` package wraps them in
+//! `cl-defstruct` types and resolves their fields lazily.
 //!
 //! All operations are read-only: the module never writes refs, the index,
 //! the worktree or the object database. Git byte data crosses the FFI as
@@ -32,7 +32,7 @@ use gix::{
 emacs::plugin_is_GPL_compatible!();
 
 #[emacs::module(
-    name = "gitoxide-core-module",
+    name = "gitoxide-core",
     defun_prefix = "gitoxide-core",
     mod_in_name = false
 )]

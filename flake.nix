@@ -47,28 +47,33 @@
             testInPackage = false;
             # The crate is a cdylib, not an application.
             app = false;
+            # Emacs's `require' looks for a native module named `gitoxide-core.so'
+            # on `load-path'; the module init provides `gitoxide-core'.
+            postInstall = ''
+              install -Dm755 "$out/lib/libgitoxide_module.so" \
+                "$out/share/emacs/site-lisp/gitoxide-core.so"
+              rm -f "$out/lib/libgitoxide_module.so"
+              rmdir "$out/lib" 2>/dev/null || true
+            '';
             devShell.extraPackages = [
               pkgs.emacs
               pkgs.git
             ];
           };
 
-          # The Elisp package and its dynamic module in one MELPA package.
-          # The module is a separate cargo build, so postPatch pins its store
-          # path in `gitoxide-core-module-file`.
+          # The Elisp package requires the native `gitoxide-core' module. The
+          # module package is a dependency so Nix puts it on the load path for
+          # byte-compilation, ERT, the dev shell and Nix users; outside Nix,
+          # users place `gitoxide-core.so' on their load path themselves.
           nagy.emacs = {
             enable = true;
             src = ./.;
             name = "gitoxide";
+            packageRequires = [ config.packages.gitoxide-module ];
             checkInputs = [
               pkgs.git
               pkgs.writableTmpDirAsHomeHook
             ];
-            postPatch = ''
-              substituteInPlace gitoxide-core.el \
-                --replace-fail "@GITOXIDE_MODULE@" \
-                  "${config.packages.gitoxide-module}/lib/libgitoxide_module.so"
-            '';
             tests.byteCompile = true;
           };
 

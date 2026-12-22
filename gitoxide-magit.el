@@ -34,37 +34,37 @@
 (require 'cl-lib)
 (require 'gitoxide)
 
-(declare-function gitoxide-core-log "ext:gitoxide-core-module"
+(declare-function gitoxide-core-log "ext:gitoxide-core"
                   (repo format rev max-count no-walk decorate-full use-mailmap))
-(declare-function gitoxide-core-short-id "ext:gitoxide-core-module" (repo spec))
-(declare-function gitoxide-core-try-rev-parse "ext:gitoxide-core-module" (repo spec))
-(declare-function gitoxide-core-config-list "ext:gitoxide-core-module"
+(declare-function gitoxide-core-short-id "ext:gitoxide-core" (repo spec))
+(declare-function gitoxide-core-try-rev-parse "ext:gitoxide-core" (repo spec))
+(declare-function gitoxide-core-config-list "ext:gitoxide-core"
                   (repo overrides))
-(declare-function gitoxide-core-config-get-all "ext:gitoxide-core-module"
+(declare-function gitoxide-core-config-get-all "ext:gitoxide-core"
                   (repo key local overrides))
-(declare-function gitoxide-core-symbolic-ref "ext:gitoxide-core-module"
+(declare-function gitoxide-core-symbolic-ref "ext:gitoxide-core"
                   (repo ref))
-(declare-function gitoxide-core-rev-parse-verify-ref "ext:gitoxide-core-module"
+(declare-function gitoxide-core-rev-parse-verify-ref "ext:gitoxide-core"
                   (repo spec abbrev))
-(declare-function gitoxide-core-merge-base-is-ancestor "ext:gitoxide-core-module"
+(declare-function gitoxide-core-merge-base-is-ancestor "ext:gitoxide-core"
                   (repo ancestor descendant))
-(declare-function gitoxide-core-ls-files-error-unmatch "ext:gitoxide-core-module"
+(declare-function gitoxide-core-ls-files-error-unmatch "ext:gitoxide-core"
                   (repo path cwd))
-(declare-function gitoxide-core-describe-long-tags "ext:gitoxide-core-module"
+(declare-function gitoxide-core-describe-long-tags "ext:gitoxide-core"
                   (repo rev))
-(declare-function gitoxide-core-worktree-list-porcelain "ext:gitoxide-core-module"
+(declare-function gitoxide-core-worktree-list-porcelain "ext:gitoxide-core"
                   (repo))
-(declare-function gitoxide-core-reflog-stash "ext:gitoxide-core-module"
+(declare-function gitoxide-core-reflog-stash "ext:gitoxide-core"
                   (repo))
-(declare-function gitoxide-core-describe-contains "ext:gitoxide-core-module"
+(declare-function gitoxide-core-describe-contains "ext:gitoxide-core"
                   (repo rev))
-(declare-function gitoxide-core-name-rev "ext:gitoxide-core-module"
+(declare-function gitoxide-core-name-rev "ext:gitoxide-core"
                   (repo rev refs anchored))
-(declare-function gitoxide-core-branch-related "ext:gitoxide-core-module"
+(declare-function gitoxide-core-branch-related "ext:gitoxide-core"
                   (repo relation rev))
-(declare-function gitoxide-core-repository-state-token "ext:gitoxide-core-module"
+(declare-function gitoxide-core-repository-state-token "ext:gitoxide-core"
                   (repo))
-(declare-function gitoxide-core-repository-reload "ext:gitoxide-core-module" (repo))
+(declare-function gitoxide-core-repository-reload "ext:gitoxide-core" (repo))
 (declare-function gitoxide-repository-bare "gitoxide" (repository))
 (declare-function magit-process-git "magit-process"
                   (destination &rest args))
@@ -940,7 +940,7 @@ Memoize negative `describe --contains' results for EFFECTIVE."
   (and gitoxide-magit-mode
        (not (file-remote-p default-directory))
        (not (gitoxide-magit--unsafe-environment-p))
-       (featurep 'gitoxide-core-module)
+       (featurep 'gitoxide-core)
        (fboundp 'gitoxide-core-log)
        (fboundp 'magit-process-git-arguments)))
 

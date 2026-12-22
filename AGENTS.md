@@ -3,7 +3,7 @@
 ## Purpose
 
 `emacs-gitoxide` binds gitoxide for Emacs. The Rust cdylib dynamic module uses
-`emacs-module-rs` and `gix`; the Elisp `gitoxide-core` layer exposes the raw
+`emacs-module-rs` and `gix`; the native `gitoxide-core` module exposes the raw
 bindings and the `gitoxide` package adds lazy `cl-defstruct` types with
 `map.el` and `seq.el` methods. Read-only inspection only. Emacs 31.1, Rust
 1.95. License: AGPL-3.0-or-later.
@@ -11,8 +11,8 @@ bindings and the `gitoxide` package adds lazy `cl-defstruct` types with
 ## Layout
 
 - `src/lib.rs` — dynamic module: repository, refs, commits, trees, entries,
-  blobs, tags and lazy revwalks as opaque user pointers.
-- `gitoxide-core.el` — loads the module and sets `gitoxide-core-module-file`.
+  blobs, tags and lazy revwalks as opaque user pointers; installed as
+  `gitoxide-core.so`.
 - `gitoxide.el` — `cl-defstruct` records, collection sequences and `map.el` /
   `seq.el` methods.
 - `gitoxide-magit.el` — optional global minor mode advising
@@ -26,9 +26,9 @@ bindings and the `gitoxide` package adds lazy `cl-defstruct` types with
 
 - `nix flake check` — the gate. Run before done.
 - `cargo test` — fast Rust loop in the Rust dev shell.
-- `emacs --batch -L . -L test -l test/gitoxide-test.el -f
-  ert-run-tests-batch-and-exit` — one ERT suite; set `GITOXIDE_MODULE_FILE` to
-  a locally built `libgitoxide_module.so`.
+- `emacs --batch -L . -L /path/to/module -L test -l test/gitoxide-test.el -f
+  ert-run-tests-batch-and-exit` — one ERT suite; put a locally built
+  `gitoxide-core.so` in a directory on `load-path`.
 - `nix fmt` — treefmt over Nix, Rust and TOML. Never run a formatter standalone.
 
 ## Architecture
@@ -94,8 +94,8 @@ repository handles once per refresh.
 - Keep module-detected negative results for `describe`, `name-rev`,
   `rev-parse`, `config`, `symbolic-ref`, `merge-base` and `ls-files`
   explicitly trusted and memoized with their status, stdout and stderr.
-- Keep `gitoxide-core.el` free of type policy: records and `map.el` / `seq.el`
-  methods belong in `gitoxide.el`.
+- Keep the native `gitoxide-core` module free of type policy: records and
+  `map.el` / `seq.el` methods belong in `gitoxide.el`.
 - Keep opaque handles behind user pointers; do not convert whole trees, blobs
   or revwalks to eager Lisp collections at the FFI boundary.
 - Keep public record slots lazy; constructors store only handles and repository
@@ -110,8 +110,8 @@ repository handles once per refresh.
   the walk shallow-aware.
 - Keep subsetting sequence methods returning lists, documented in the README;
   do not pretend a reversed or sorted tree is still a Git tree.
-- Keep `gitoxide-core-module-file` at the `@GITOXIDE_MODULE@` placeholder; the
-  flake substitutes the built store path in `postPatch`.
+- Keep the native module installed as `gitoxide-core.so` on Emacs's load path;
+  the module init provides the `gitoxide-core` feature.
 - Keep the `;;;###autoload` cookies on the two repository entry points.
 - Tests create their own temporary Git repositories with the `git` CLI; never
   touch the host repository.
