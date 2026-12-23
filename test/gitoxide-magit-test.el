@@ -291,6 +291,72 @@
       (should-not (gitoxide-magit-test--invoke
                    (append globals '("status" "--porcelain")))))))
 
+(ert-deftest gitoxide-magit-test-log-mailmap ()
+  "Map log identities through .mailmap, mailmap.file and mailmap.blob."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false"
+                      "-c" "color.diff=false"
+                      "-c" "diff.noPrefix=false"))
+           (format "%an|%ae|%aN|%aE|%cn|%ce|%cN|%cE")
+           (log-args (lambda (extra)
+                       (append globals
+                               (delq nil (list "log"
+                                               (concat "--format=" format)
+                                               extra "--")))))
+           (check-log (lambda (extra)
+                        (let* ((args (funcall log-args extra))
+                               (result (gitoxide-magit-test--invoke args)))
+                          (should result)
+                          (should (equal (plist-get result :stdout)
+                                         (apply #'gitoxide-magit-test--git-bytes
+                                                dir args)))))))
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (let ((gitoxide-test--date "1700000300 +0000"))
+        (gitoxide-test--git dir "-c" "user.name=Other Name"
+                            "-c" "user.email=Other@Example.Com"
+                            "commit" "--allow-empty" "-m" "other\n"))
+      (write-region
+       (concat "Canonical User <canonical@example.com> Test User <test@example.com>\n"
+               "Mapped Other <other@example.com>\n")
+       nil (expand-file-name ".mailmap" dir) nil 'quiet)
+      (dolist (extra '(nil "--use-mailmap"))
+        (funcall check-log extra))
+      (delete-file (expand-file-name ".mailmap" dir))
+      (write-region
+       "Root Map <root@example.com> Test User <test@example.com>\n"
+       nil (expand-file-name "root.map" dir) nil 'quiet)
+      (gitoxide-test--git dir "config" "mailmap.file" "root.map")
+      (funcall check-log nil)
+      (write-region
+       "Updated Map <updated@example.com> Test User <test@example.com>\n"
+       nil (expand-file-name "root.map" dir) nil 'quiet)
+      (funcall check-log nil)
+      (gitoxide-test--git dir "config" "mailmap.file"
+                          (expand-file-name "root.map" dir))
+      (funcall check-log nil)
+      (gitoxide-test--git dir "config" "--unset" "mailmap.file")
+      (write-region
+       "Blob Map <blob@example.com> Test User <test@example.com>\n"
+       nil (expand-file-name "blob.map" dir) nil 'quiet)
+      (let ((blob (gitoxide-test--git-line dir "hash-object" "-w" "blob.map")))
+        (gitoxide-test--git dir "config" "mailmap.blob" blob)
+        (funcall check-log nil))
+      (let ((args (funcall log-args nil)))
+        (gitoxide-magit-clear-cache)
+        (gitoxide-test--git dir "config" "mailmap.blob" "HEAD")
+        (should-error (gitoxide-magit-test--invoke args))
+        (gitoxide-test--git dir "config" "mailmap.blob" "missing")
+        (should-error (gitoxide-magit-test--invoke args))
+        (gitoxide-test--git dir "config" "--unset" "mailmap.blob")
+        (gitoxide-test--git dir "config" "mailmap.file" "missing.map")
+        (should-error (gitoxide-magit-test--invoke args))))))
+
 (ert-deftest gitoxide-magit-test-log-ranges ()
   "Serve two-dot revision ranges in logs through the module."
   (gitoxide-test-with-repo fixture
@@ -827,11 +893,13 @@
                          process-environment)))
               (should (gitoxide-magit--unsafe-environment-p))
               (should-not (gitoxide-magit--usable-p)))
-            (write-region "Proper <proper@example.com> Test <test@example.com>\n"
-                          nil (expand-file-name ".mailmap" dir) nil 'quiet)
-            (should (equal (gitoxide-magit--around-process-git
-                            fallback nil "log" "--format=%aN" "HEAD" "--")
-                           '(:fallback (nil "log" "--format=%aN" "HEAD" "--")))))
+            (write-region
+             "Proper <proper@example.com> Test User <test@example.com>\n"
+             nil (expand-file-name ".mailmap" dir) nil 'quiet)
+            (with-temp-buffer
+              (should (zerop (gitoxide-magit--around-process-git
+                              fallback t "log" "--format=%aN" "HEAD" "--")))
+              (should (equal (buffer-string) "Proper\nProper\nProper\n"))))
         (gitoxide-magit-mode -1))
       (should-not (advice-member-p #'gitoxide-magit--around-process-git
                                    'magit-process-git)))))

@@ -70,7 +70,9 @@ with `pcase`, serves simple queries, `branch --merged`/`--contains`,
 stash `reflog`, full `symbolic-ref`, `rev-parse --verify --abbrev-ref` and
 `--symbolic-full-name`, and supported log formats through the module, and
 falls back to external Git on unsupported shapes, untrusted non-zero status
-or stderr, remote directories, mailmaps or module failures.  Unmatched command
+or stderr, remote directories, mailmap-affected commands outside `log` or
+module failures.  Supported log formats resolve `%aN`, `%aE`, `%cN` and
+`%cE` through `gix` mailmap.  Unmatched command
 shapes log an external-fallback message; the allow list in
 `gitoxide-magit--match` marks known shapes that fall back silently, including
 `diff`, `show`, `status` and `update-index --refresh`.  Module-detected

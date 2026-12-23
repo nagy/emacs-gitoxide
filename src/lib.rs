@@ -476,6 +476,9 @@ fn repository_state_token(repo: &RepositoryHandle) -> Result<String> {
             Err(_) => hash_u64(&mut hash, 0),
         }
     }
+    if let Ok(Some(path)) = mailmap_file_path(&repo.repo) {
+        hash_file_contents(&mut hash, &path);
+    }
     hash_file_contents(&mut hash, &repo.repo.index_path());
     if let Ok(worktrees) = repo.repo.worktrees() {
         hash_u64(&mut hash, worktrees.len() as u64);
@@ -1889,11 +1892,15 @@ enum LogToken {
     HashShort,
     Decorate,
     AuthorName,
+    AuthorNameMapped,
     AuthorEmail,
+    AuthorEmailMapped,
     AuthorTime,
     AuthorDate,
     CommitterName,
+    CommitterNameMapped,
     CommitterEmail,
+    CommitterEmailMapped,
     CommitterTime,
     CommitterDate,
     Subject,
@@ -1913,10 +1920,9 @@ const fn parse_hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn parse_log_format(format: &[u8]) -> Result<(Vec<LogToken>, bool)> {
+fn parse_log_format(format: &[u8]) -> Result<Vec<LogToken>> {
     let mut tokens = Vec::new();
     let mut literal = Vec::new();
-    let mut mailmap_sensitive = false;
     let flush = |tokens: &mut Vec<LogToken>, literal: &mut Vec<u8>| {
         if !literal.is_empty() {
             tokens.push(LogToken::Literal(std::mem::take(literal)));
@@ -1945,15 +1951,9 @@ fn parse_log_format(format: &[u8]) -> Result<(Vec<LogToken>, bool)> {
             b'a' => {
                 index += 1;
                 match format.get(index).copied() {
-                    Some(b'N') => {
-                        mailmap_sensitive = true;
-                        tokens.push(LogToken::AuthorName);
-                    }
+                    Some(b'N') => tokens.push(LogToken::AuthorNameMapped),
                     Some(b'n') => tokens.push(LogToken::AuthorName),
-                    Some(b'E') => {
-                        mailmap_sensitive = true;
-                        tokens.push(LogToken::AuthorEmail);
-                    }
+                    Some(b'E') => tokens.push(LogToken::AuthorEmailMapped),
                     Some(b'e') => tokens.push(LogToken::AuthorEmail),
                     Some(b't') => tokens.push(LogToken::AuthorTime),
                     Some(b'd') => tokens.push(LogToken::AuthorDate),
@@ -1963,15 +1963,9 @@ fn parse_log_format(format: &[u8]) -> Result<(Vec<LogToken>, bool)> {
             b'c' => {
                 index += 1;
                 match format.get(index).copied() {
-                    Some(b'N') => {
-                        mailmap_sensitive = true;
-                        tokens.push(LogToken::CommitterName);
-                    }
+                    Some(b'N') => tokens.push(LogToken::CommitterNameMapped),
                     Some(b'n') => tokens.push(LogToken::CommitterName),
-                    Some(b'E') => {
-                        mailmap_sensitive = true;
-                        tokens.push(LogToken::CommitterEmail);
-                    }
+                    Some(b'E') => tokens.push(LogToken::CommitterEmailMapped),
                     Some(b'e') => tokens.push(LogToken::CommitterEmail),
                     Some(b't') => tokens.push(LogToken::CommitterTime),
                     Some(b'd') => tokens.push(LogToken::CommitterDate),
@@ -1998,7 +1992,7 @@ fn parse_log_format(format: &[u8]) -> Result<(Vec<LogToken>, bool)> {
         index += 1;
     }
     flush(&mut tokens, &mut literal);
-    Ok((tokens, mailmap_sensitive))
+    Ok(tokens)
 }
 
 const fn is_ascii_whitespace(byte: u8) -> bool {
@@ -2150,6 +2144,133 @@ fn has_mailmap(repo: &gix::Repository) -> bool {
     false
 }
 
+fn mailmap_file_path(repo: &gix::Repository) -> Result<Option<std::path::PathBuf>> {
+    let Some(path) = repo
+        .config_snapshot()
+        .trusted_path(gix::config::tree::Mailmap::FILE)?
+    else {
+        return Ok(None);
+    };
+    if path.is_absolute() {
+        Ok(Some(path))
+    } else {
+        let base = repo.workdir().unwrap_or_else(|| repo.git_dir());
+        Ok(Some(base.join(path)))
+    }
+}
+
+fn ascii_lowercase(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(u8::to_ascii_lowercase).collect()
+}
+
+struct Mailmap {
+    snapshot: gix::mailmap::Snapshot,
+    specific: HashMap<(Vec<u8>, Vec<u8>), bool>,
+    generic_with_new_email: HashSet<Vec<u8>>,
+}
+
+impl Mailmap {
+    fn load(repo: &gix::Repository) -> Result<Self> {
+        let mut snapshot = gix::mailmap::Snapshot::default();
+        let mut blob_id = match repo
+            .config_snapshot()
+            .string(gix::config::tree::Mailmap::BLOB)
+        {
+            Some(spec) => Some(repo.rev_parse_single(spec.as_bstr())?.detach()),
+            None => None,
+        };
+        match repo.workdir() {
+            None => {
+                if blob_id.is_none()
+                    && let Ok(mut head) = repo.head()
+                    && let Ok(commit) = head.peel_to_commit()
+                    && let Ok(tree) = commit.tree()
+                    && let Some(entry) = tree.find_entry(".mailmap")
+                {
+                    blob_id = Some(entry.object_id());
+                }
+            }
+            Some(root) => {
+                let path = root.join(".mailmap");
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(log_err("the worktree .mailmap file is a symlink"));
+                    }
+                    Ok(_) => {
+                        let bytes = std::fs::read(&path).map_err(|err| {
+                            log_err(format!("could not read worktree .mailmap: {err}"))
+                        })?;
+                        snapshot.merge(gix::mailmap::parse_ignore_errors(&bytes));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(log_err(format!("could not read worktree .mailmap: {err}")));
+                    }
+                }
+            }
+        }
+        if let Some(id) = blob_id {
+            let object = repo.find_object(id)?;
+            if object.kind != gix::objs::Kind::Blob {
+                return Err(log_err("mailmap.blob is not a blob"));
+            }
+            snapshot.merge(gix::mailmap::parse_ignore_errors(&object.data));
+        }
+        if let Some(path) = mailmap_file_path(repo)? {
+            let bytes = std::fs::read(&path).map_err(|err| {
+                log_err(format!(
+                    "unable to open mailmap at {}: {err}",
+                    path.display()
+                ))
+            })?;
+            snapshot.merge(gix::mailmap::parse_ignore_errors(&bytes));
+        }
+        let mut specific = HashMap::new();
+        let mut generic_with_new_email = HashSet::new();
+        for entry in snapshot.iter() {
+            let has_new_email = entry.new_email().is_some();
+            let old_email = ascii_lowercase(entry.old_email());
+            if let Some(old_name) = entry.old_name() {
+                specific.insert((old_email, ascii_lowercase(old_name)), has_new_email);
+            } else if has_new_email {
+                generic_with_new_email.insert(old_email);
+            }
+        }
+        Ok(Self {
+            snapshot,
+            specific,
+            generic_with_new_email,
+        })
+    }
+
+    fn has_new_email(&self, signature: gix::actor::SignatureRef<'_>) -> bool {
+        let old_email = ascii_lowercase(signature.email);
+        let old_name = ascii_lowercase(signature.name);
+        self.specific
+            .get(&(old_email.clone(), old_name))
+            .copied()
+            .unwrap_or_else(|| self.generic_with_new_email.contains(&old_email))
+    }
+}
+
+fn resolved_email<'a>(
+    mailmap: Option<&'a Mailmap>,
+    signature: gix::actor::SignatureRef<'a>,
+    resolved: Option<&gix::mailmap::snapshot::ResolvedSignature<'a>>,
+) -> &'a gix::bstr::BStr {
+    let Some(email) = resolved.and_then(|resolved| resolved.email) else {
+        return signature.email;
+    };
+    // gix normalizes email case for name-only mappings; Git keeps the original email.
+    if email != signature.email
+        && email.eq_ignore_ascii_case(signature.email)
+        && mailmap.is_some_and(|mailmap| !mailmap.has_new_email(signature))
+    {
+        return signature.email;
+    }
+    email
+}
+
 fn append_literal(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
@@ -2181,6 +2302,7 @@ fn format_commit(
     cached: &CachedCommit,
     tokens: &[LogToken],
     decorations: Option<&HashMap<ObjectId, Vec<Vec<u8>>>>,
+    mailmap: Option<&Mailmap>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let commit = gix::ObjectDetached {
@@ -2206,6 +2328,18 @@ fn format_commit(
     }
     let author = commit.author()?;
     let committer = commit.committer()?;
+    let mapped_author = mailmap.and_then(|mailmap| mailmap.snapshot.try_resolve_ref(author));
+    let mapped_committer = mailmap.and_then(|mailmap| mailmap.snapshot.try_resolve_ref(committer));
+    let author_name = mapped_author
+        .as_ref()
+        .and_then(|resolved| resolved.name)
+        .unwrap_or(author.name);
+    let author_email = resolved_email(mailmap, author, mapped_author.as_ref());
+    let committer_name = mapped_committer
+        .as_ref()
+        .and_then(|resolved| resolved.name)
+        .unwrap_or(committer.name);
+    let committer_email = resolved_email(mailmap, committer, mapped_committer.as_ref());
     for token in tokens {
         match token {
             LogToken::Literal(bytes) => append_literal(out, bytes),
@@ -2225,7 +2359,9 @@ fn format_commit(
                 }
             }
             LogToken::AuthorName => append_literal(out, author.name.as_ref()),
+            LogToken::AuthorNameMapped => append_literal(out, author_name.as_ref()),
             LogToken::AuthorEmail => append_literal(out, author.email.as_ref()),
+            LogToken::AuthorEmailMapped => append_literal(out, author_email.as_ref()),
             LogToken::AuthorTime => {
                 append_literal(out, author.time()?.seconds.to_string().as_bytes());
             }
@@ -2237,7 +2373,9 @@ fn format_commit(
                 append_literal(out, date.as_bytes());
             }
             LogToken::CommitterName => append_literal(out, committer.name.as_ref()),
+            LogToken::CommitterNameMapped => append_literal(out, committer_name.as_ref()),
             LogToken::CommitterEmail => append_literal(out, committer.email.as_ref()),
+            LogToken::CommitterEmailMapped => append_literal(out, committer_email.as_ref()),
             LogToken::CommitterTime => {
                 append_literal(out, committer.time()?.seconds.to_string().as_bytes());
             }
@@ -2267,9 +2405,9 @@ fn log(
     max_count: Option<i64>,
     no_walk: Value<'_>,
     decorate_full: Value<'_>,
-    use_mailmap: Value<'_>,
+    _use_mailmap: Value<'_>,
 ) -> Result<Vec<u8>> {
-    let (tokens, mailmap_sensitive) = parse_log_format(&format)?;
+    let tokens = parse_log_format(&format)?;
     let decorate_full = decorate_full.is_not_nil();
     let has_decorate = tokens
         .iter()
@@ -2277,9 +2415,7 @@ fn log(
     if has_decorate && !decorate_full {
         return Err(log_err("log format uses %D without --decorate=full"));
     }
-    if (use_mailmap.is_not_nil() || mailmap_sensitive) && has_mailmap(&repo.repo) {
-        return Err(log_err("mailmap is not supported by the log fast path"));
-    }
+    let mailmap = Mailmap::load(&repo.repo)?;
     let max_count = match max_count {
         Some(count) if count < 0 => return Err(log_err("negative log max-count")),
         Some(count) => usize::try_from(count).map_err(|_| log_err("log max-count overflow"))?,
@@ -2302,7 +2438,14 @@ fn log(
         }
         if max_count > 0 {
             let commit = cached_commit_data(&repo.repo, tip)?;
-            format_commit(&repo.repo, &commit, &tokens, decorations.as_ref(), &mut out)?;
+            format_commit(
+                &repo.repo,
+                &commit,
+                &tokens,
+                decorations.as_ref(),
+                Some(&mailmap),
+                &mut out,
+            )?;
         }
         return Ok(out);
     }
@@ -2319,7 +2462,14 @@ fn log(
         }
         let info = info.map_err(|err| log_err(err.to_string()))?;
         let commit = cached_commit_data(&repo.repo, info.id)?;
-        format_commit(&repo.repo, &commit, &tokens, decorations.as_ref(), &mut out)?;
+        format_commit(
+            &repo.repo,
+            &commit,
+            &tokens,
+            decorations.as_ref(),
+            Some(&mailmap),
+            &mut out,
+        )?;
     }
     Ok(out)
 }

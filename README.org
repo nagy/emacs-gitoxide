@@ -32,8 +32,10 @@ read-only shapes (~rev-parse~, including ~--verify --abbrev-ref~ and
 ~ls-files --error-unmatch~; ~worktree list --porcelain -z~; stash ~reflog~;
 and supported ~log~ formats and two-dot revision ranges) and falls back to
 Magit's external Git process for everything else, including untrusted
-failures, local-only directories, unsupported options and mailmap
-repositories.  Unmatched command shapes report an external fallback with
+failures, local-only directories, unsupported options and mailmap-affected
+shapes outside supported logs.  Supported log formats resolve ~%aN~, ~%aE~,
+~%cN~ and ~%cE~ through ~.mailmap~, ~mailmap.file~ and ~mailmap.blob~.
+Unmatched command shapes report an external fallback with
 ~message~; the allow list in ~gitoxide-magit--match~ marks known unsupported
 ~diff~, ~show~, ~status~ and ~update-index --refresh~ shapes so they fall back
 silently.  Module-detected failures for config, symbolic refs, describe,

@@ -17,6 +17,7 @@ gix = { version = "0.91", default-features = false, features = [
   "sha1",
   "sha256",
   "revision",
+  "mailmap",
 ] }
 
 [lints.clippy]

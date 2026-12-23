@@ -365,6 +365,7 @@ dependencies = [
  "gix-index",
  "gix-lock",
  "gix-macros",
+ "gix-mailmap",
  "gix-note",
  "gix-object",
  "gix-odb",
@@ -685,6 +686,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "gix-mailmap"
+version = "0.36.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2258e100f5112dead3a353ee9f49b6bfa39d1925d40d30bd93eb752b011b74f7"
+dependencies = [
+ "bstr",
+ "gix-actor",
+ "gix-date",
+ "gix-error",
 ]
 
 [[package]]
