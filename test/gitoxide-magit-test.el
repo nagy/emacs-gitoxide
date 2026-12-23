@@ -839,6 +839,22 @@
       (gitoxide-magit-test--invoke args)
       (should (= 2 (plist-get (gitoxide-magit-cache-stats) :hits))))))
 
+(ert-deftest gitoxide-magit-test-mode-without-magit-process ()
+  "Enable the mode without requiring Magit's process library."
+  (let ((original-require (symbol-function 'require)))
+    (cl-letf (((symbol-function 'require)
+               (lambda (feature &rest args)
+                 (if (eq feature 'magit-process)
+                     (error "Unexpected require of magit-process")
+                   (apply original-require feature args)))))
+      (gitoxide-magit-mode 1)
+      (unwind-protect
+          (should (advice-member-p #'gitoxide-magit--around-process-git
+                                   'magit-process-git))
+        (gitoxide-magit-mode -1))))
+  (should-not (advice-member-p #'gitoxide-magit--around-process-git
+                               'magit-process-git)))
+
 (ert-deftest gitoxide-magit-test-fallback-and-mode ()
   "Check unsupported calls fall back and the mode toggles advice."
   (gitoxide-test-with-repo fixture

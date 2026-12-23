@@ -989,7 +989,6 @@ else falls back to Magit's normal Git subprocess."
   :group 'gitoxide-magit
   (if gitoxide-magit-mode
       (progn
-        (require 'magit-process)
         (advice-add 'magit-process-git :around
                     #'gitoxide-magit--around-process-git)
         (gitoxide-magit-clear-cache)
