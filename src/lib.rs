@@ -3711,6 +3711,111 @@ fn config_list(repo: &RepositoryHandle, overrides: Vec<u8>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigScope {
+    All,
+    Local,
+    Global,
+}
+
+const fn parse_config_scope(scope: &[u8]) -> Option<ConfigScope> {
+    match scope {
+        b"all" => Some(ConfigScope::All),
+        b"local" => Some(ConfigScope::Local),
+        b"global" => Some(ConfigScope::Global),
+        _ => None,
+    }
+}
+
+fn config_entries_for_scope(
+    repo: &gix::Repository,
+    scope: ConfigScope,
+    overrides: &[u8],
+) -> Result<Vec<ParsedConfigEntry>> {
+    let mut entries = config_entries(repo)?;
+    entries.retain(|entry| match scope {
+        ConfigScope::All => true,
+        ConfigScope::Local => entry.source == gix::config::Source::Local,
+        ConfigScope::Global => matches!(
+            entry.source,
+            gix::config::Source::Git | gix::config::Source::User
+        ),
+    });
+    if scope == ConfigScope::All {
+        for override_entry in overrides.split(|byte| *byte == 0) {
+            add_config_override(&mut entries, override_entry)?;
+        }
+    }
+    Ok(entries)
+}
+
+fn config_get_all_triple(
+    repo: &gix::Repository,
+    key: &[u8],
+    scope: ConfigScope,
+    overrides: &[u8],
+) -> Result<(i64, Vec<u8>, Vec<u8>)> {
+    let Some(query) = normalize_config_query(key) else {
+        return Ok((-1, Vec::new(), Vec::new()));
+    };
+    let entries = config_entries_for_scope(repo, scope, overrides)?;
+    let mut out = Vec::new();
+    let mut found = false;
+    for entry in entries {
+        if entry.key == query {
+            found = true;
+            if let Some(value) = entry.value {
+                out.extend_from_slice(&value);
+            }
+            out.push(0);
+        }
+    }
+    if found {
+        Ok((0, out, Vec::new()))
+    } else {
+        Ok((1, Vec::new(), Vec::new()))
+    }
+}
+
+fn config_get_bool_triple(
+    repo: &gix::Repository,
+    key: &[u8],
+    scope: ConfigScope,
+    overrides: &[u8],
+) -> Result<(i64, Vec<u8>, Vec<u8>)> {
+    let Some(query) = normalize_config_query(key) else {
+        return Ok((-1, Vec::new(), Vec::new()));
+    };
+    let entries = config_entries_for_scope(repo, scope, overrides)?;
+    let mut result = None;
+    for entry in entries {
+        if entry.key != query {
+            continue;
+        }
+        let parsed = match entry.value {
+            None => true,
+            Some(value) => {
+                if let Ok(boolean) = gix::config::Boolean::try_from(gix::bstr::BStr::new(&value)) {
+                    boolean.is_true()
+                } else {
+                    let mut stderr = b"fatal: bad boolean config value '".to_vec();
+                    stderr.extend_from_slice(&value);
+                    stderr.extend_from_slice(b"' for '");
+                    stderr.extend_from_slice(&query);
+                    stderr.extend_from_slice(b"'\n");
+                    return Ok((128, Vec::new(), stderr));
+                }
+            }
+        };
+        result = Some(parsed);
+    }
+    Ok(match result {
+        Some(true) => (0, b"true\n".to_vec(), Vec::new()),
+        Some(false) => (0, b"false\n".to_vec(), Vec::new()),
+        None => (1, Vec::new(), Vec::new()),
+    })
+}
+
 /// Return `(STATUS STDOUT STDERR)` for `config --get-all -z --include KEY`.
 ///
 /// `LOCAL_ONLY` restricts the lookup to the local configuration file, ignoring
@@ -3723,33 +3828,49 @@ fn config_get_all<'e>(
     local_only: Value<'_>,
     overrides: Vec<u8>,
 ) -> Result<Value<'e>> {
-    let Some(query) = normalize_config_query(&key) else {
+    let scope = if local_only.is_not_nil() {
+        ConfigScope::Local
+    } else {
+        ConfigScope::All
+    };
+    let result = config_get_all_triple(&repo.repo, &key, scope, &overrides)?;
+    triple_value(env, result)
+}
+
+/// Return `(STATUS STDOUT STDERR)` for `config --get-all -z --include KEY`.
+///
+/// `SCOPE` is `"all"`, `"local"` or `"global"`.  Only `"all"` applies
+/// command-line `OVERRIDES`.  A missing key yields status 1 with empty output.
+#[defun]
+fn config_get_all_scoped<'e>(
+    env: &'e Env,
+    repo: &RepositoryHandle,
+    key: Vec<u8>,
+    scope: Vec<u8>,
+    overrides: Vec<u8>,
+) -> Result<Value<'e>> {
+    let Some(scope) = parse_config_scope(&scope) else {
         return triple_value(env, (-1, Vec::new(), Vec::new()));
     };
-    let local_only = local_only.is_not_nil();
-    let mut entries = config_entries(&repo.repo)?;
-    if !local_only {
-        for override_entry in overrides.split(|byte| *byte == 0) {
-            add_config_override(&mut entries, override_entry)?;
-        }
-    }
-    let mut out = Vec::new();
-    let mut found = false;
-    for entry in entries {
-        if local_only && entry.source != gix::config::Source::Local {
-            continue;
-        }
-        if entry.key == query {
-            found = true;
-            if let Some(value) = entry.value {
-                out.extend_from_slice(&value);
-            }
-            out.push(0);
-        }
-    }
-    if found {
-        triple_value(env, (0, out, Vec::new()))
-    } else {
-        triple_value(env, (1, Vec::new(), Vec::new()))
-    }
+    let result = config_get_all_triple(&repo.repo, &key, scope, &overrides)?;
+    triple_value(env, result)
+}
+
+/// Return `(STATUS STDOUT STDERR)` for `config --bool --include KEY`.
+///
+/// `SCOPE` is `"all"`, `"local"` or `"global"`.  Only `"all"` applies
+/// command-line `OVERRIDES`.
+#[defun]
+fn config_get_bool<'e>(
+    env: &'e Env,
+    repo: &RepositoryHandle,
+    key: Vec<u8>,
+    scope: Vec<u8>,
+    overrides: Vec<u8>,
+) -> Result<Value<'e>> {
+    let Some(scope) = parse_config_scope(&scope) else {
+        return triple_value(env, (-1, Vec::new(), Vec::new()));
+    };
+    let result = config_get_bool_triple(&repo.repo, &key, scope, &overrides)?;
+    triple_value(env, result)
 }

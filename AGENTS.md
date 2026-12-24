@@ -65,7 +65,9 @@ tag lookup rejects lightweight tags with `user-error`.
 `magit-process-git` with `:around`.  It matches exact read-only argv shapes
 with `pcase`, serves simple queries, `branch --merged`/`--contains`,
 `describe --contains` and `--long --tags`, `name-rev`,
-`config --list -z` and `config --get-all --include`, `merge-base
+`for-each-ref` with `%(refname)` or `%(symref)%(refname:short)`,
+`config --list -z`, `config --get-all --include` in local, global and merged
+scopes, `config --bool --include`, `merge-base
 --is-ancestor`, `ls-files --error-unmatch`, `worktree list --porcelain -z`,
 stash `reflog`, full `symbolic-ref`, `rev-parse --verify --abbrev-ref` and
 `--symbolic-full-name`, and supported log formats through the module, and
@@ -77,8 +79,9 @@ shapes log an external-fallback message; the allow list in
 `gitoxide-magit--match` marks known shapes that fall back silently, including
 `diff`, `show`, `status` and `update-index --refresh`.  Module-detected
 failures for config, symbolic refs, describe, name-rev, rev-parse, merge-base
-and ls-files are trusted results served without fallback.  `config --list -z`
-and `config --get-all` emit resolved includes like Git.  Successful command
+and ls-files are trusted results served without fallback.  `config --list -z`,
+`config --get-all` and `config --bool` emit resolved includes like Git.
+Successful command
 results and trusted failures are memoized during Magit refreshes by effective
 arguments and a module repository state token computed once per refresh and
 covering HEAD, refs, shallow commits, object database, config, mailmap, index,

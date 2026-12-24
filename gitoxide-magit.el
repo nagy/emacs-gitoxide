@@ -40,8 +40,10 @@
 (declare-function gitoxide-core-try-rev-parse "ext:gitoxide-core" (repo spec))
 (declare-function gitoxide-core-config-list "ext:gitoxide-core"
                   (repo overrides))
-(declare-function gitoxide-core-config-get-all "ext:gitoxide-core"
-                  (repo key local overrides))
+(declare-function gitoxide-core-config-get-all-scoped "ext:gitoxide-core"
+                  (repo key scope overrides))
+(declare-function gitoxide-core-config-get-bool "ext:gitoxide-core"
+                  (repo key scope overrides))
 (declare-function gitoxide-core-symbolic-ref "ext:gitoxide-core"
                   (repo ref))
 (declare-function gitoxide-core-rev-parse-verify-ref "ext:gitoxide-core"
@@ -354,14 +356,24 @@ Memoize successful results and results marked trusted."
                          (not (string-empty-p stderr)))
                  '(:trusted t)))))))
 
-(defun gitoxide-magit--config-get-all (key local overrides)
+(defun gitoxide-magit--config-get-all (key scope overrides)
   "Return config --get-all output for KEY.
-LOCAL restricts to local config; OVERRIDES are command-line config values."
+SCOPE is `all', `local' or `global'; OVERRIDES are command-line config values."
   (let* ((repository (gitoxide-magit--repository))
          (handle (gitoxide-repository--handle repository)))
     (gitoxide-magit--module-result
-     (gitoxide-core-config-get-all
-      handle key local (mapconcat #'identity overrides "\0")))))
+     (gitoxide-core-config-get-all-scoped
+      handle key (symbol-name scope)
+      (mapconcat #'identity overrides "\0")))))
+
+(defun gitoxide-magit--config-bool (key scope overrides)
+  "Return `config --bool --include KEY' result for SCOPE and OVERRIDES."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository)))
+    (gitoxide-magit--module-result
+     (gitoxide-core-config-get-bool
+      handle key (symbol-name scope)
+      (mapconcat #'identity overrides "\0")))))
 
 (defun gitoxide-magit--config-list (overrides)
   "Return `config --list -z' output for OVERRIDES."
@@ -483,23 +495,119 @@ Serve unresolved revisions as trusted failures."
        (string-prefix-p "refs/" pattern)
        (not (seq-some (lambda (char) (memq char '(?* ?? ?\[ ?\\))) pattern))))
 
+(defun gitoxide-magit--for-each-ref-match-p (name pattern)
+  "Return non-nil when ref NAME matches simple PATTERN."
+  (or (equal name pattern)
+      (string-prefix-p
+       (if (string-suffix-p "/" pattern) pattern (concat pattern "/"))
+       name)))
+
+(defun gitoxide-magit--for-each-ref-refs ()
+  "Return `for-each-ref' refs as an alist of NAME and REF."
+  (mapcar (lambda (ref)
+            (cons (gitoxide-ref-name ref) ref))
+          (seq-into (gitoxide-repository-refs
+                     (gitoxide-magit--repository) "refs/")
+                    'list)))
+
 (defun gitoxide-magit--for-each-ref-refname (pattern)
   "Return `for-each-ref --format=%(refname)' output for PATTERN."
-  (let* ((prefix (concat pattern "/"))
-         (names
-          (sort
-           (seq-filter
-            (lambda (name)
-              (or (equal name pattern)
-                  (string-prefix-p prefix name)))
-            (mapcar #'gitoxide-ref-name
-                    (seq-into (gitoxide-repository-refs
-                               (gitoxide-magit--repository) "refs/")
-                              'list)))
-           #'string<)))
+  (let ((names
+         (sort
+          (seq-keep (lambda (entry)
+                      (let ((name (car entry)))
+                        (and (gitoxide-magit--for-each-ref-match-p name pattern)
+                             name)))
+                    (gitoxide-magit--for-each-ref-refs))
+          #'string<)))
     (if names
         (concat (mapconcat #'identity names "\n") "\n")
       "")))
+
+(defun gitoxide-magit--for-each-ref-resolve-symref (name refs seen)
+  "Resolve symbolic ref NAME through REFS, or return nil when broken.
+SEEN prevents following cycles."
+  (unless (member name seen)
+    (when-let* ((entry (assoc name refs))
+                (ref (cdr entry)))
+      (if-let* ((target (gitoxide-ref-symbolic-target ref)))
+          (gitoxide-magit--for-each-ref-resolve-symref
+           target refs (cons name seen))
+        name))))
+
+(defun gitoxide-magit--for-each-ref-short-candidates (name)
+  "Return short-name candidates for ref NAME, most specific first."
+  (let ((candidates nil))
+    (when (and (string-prefix-p "refs/remotes/" name)
+               (string-suffix-p "/HEAD" name))
+      (let ((middle (substring name (length "refs/remotes/")
+                               (- (length name) (length "/HEAD")))))
+        (unless (string-empty-p middle)
+          (push middle candidates))))
+    (when (string-prefix-p "refs/heads/" name)
+      (push (substring name (length "refs/heads/")) candidates))
+    (when (string-prefix-p "refs/tags/" name)
+      (push (substring name (length "refs/tags/")) candidates))
+    (when (string-prefix-p "refs/remotes/" name)
+      (push (substring name (length "refs/remotes/")) candidates))
+    (when (string-prefix-p "refs/" name)
+      (push (substring name (length "refs/")) candidates))
+    (push name candidates)
+    (nreverse candidates)))
+
+(defun gitoxide-magit--for-each-ref-candidate-unique-p
+    (candidate name all-names)
+  "Return non-nil when CANDIDATE uniquely denotes ref NAME in ALL-NAMES."
+  (let ((matches nil))
+    (dolist (full (list candidate
+                         (concat "refs/" candidate)
+                         (concat "refs/tags/" candidate)
+                         (concat "refs/heads/" candidate)
+                         (concat "refs/remotes/" candidate)
+                         (concat "refs/remotes/" candidate "/HEAD")))
+      (when (and (gethash full all-names)
+                 (not (member full matches)))
+        (push full matches)))
+    (equal matches (list name))))
+
+(defun gitoxide-magit--for-each-ref-short-name (name all-names)
+  "Return Git's `%(refname:short)' for NAME given ALL-NAMES."
+  (or (seq-find (lambda (candidate)
+                  (gitoxide-magit--for-each-ref-candidate-unique-p
+                   candidate name all-names))
+                (gitoxide-magit--for-each-ref-short-candidates name))
+      name))
+
+(defun gitoxide-magit--for-each-ref-symref-short (pattern)
+  "Return `for-each-ref --format=%(symref)%(refname:short)' output for PATTERN."
+  (let* ((refs (gitoxide-magit--for-each-ref-refs))
+         (all-names (make-hash-table :test 'equal)))
+    (dolist (entry refs)
+      (puthash (car entry) t all-names))
+    (let ((entries
+           (sort
+            (seq-keep
+             (lambda (entry)
+               (let ((name (car entry))
+                     (ref (cdr entry)))
+                 (when (gitoxide-magit--for-each-ref-match-p name pattern)
+                   (if (gitoxide-ref-symbolic-target ref)
+                       (when-let* ((target
+                                    (gitoxide-magit--for-each-ref-resolve-symref
+                                     name refs nil)))
+                         (cons name
+                               (concat
+                                target
+                                (gitoxide-magit--for-each-ref-short-name
+                                 name all-names))))
+                     (cons name
+                           (gitoxide-magit--for-each-ref-short-name
+                            name all-names))))))
+             refs)
+            (lambda (left right) (string< (car left) (car right))))))
+      (if entries
+          (concat (mapconcat #'cdr entries "\n") "\n")
+        ""))))
 
 (defun gitoxide-magit--parse-log-args (args)
   "Parse supported log ARGS, returning a plist or nil."
@@ -783,6 +891,13 @@ Log unmatched command shapes before falling back."
                         (lambda ()
                           (gitoxide-magit--ok
                            (gitoxide-magit--for-each-ref-refname pattern)))))
+                     (`("for-each-ref"
+                        "--format=%(symref)%(refname:short)" ,pattern)
+                      (when (gitoxide-magit--for-each-ref-pattern-p pattern)
+                        (lambda ()
+                          (gitoxide-magit--ok
+                           (gitoxide-magit--for-each-ref-symref-short
+                            pattern)))))
                      ('("config" "--list" "-z")
                       (lambda ()
                         (gitoxide-magit--ok
@@ -791,12 +906,22 @@ Log unmatched command shapes before falling back."
                       (when (stringp key)
                         (lambda ()
                           (gitoxide-magit--config-get-all
-                           key t (caddr split)))))
+                           key 'local (caddr split)))))
+                     (`("config" "--global" "-z" "--get-all" "--include" ,key)
+                      (when (stringp key)
+                        (lambda ()
+                          (gitoxide-magit--config-get-all
+                           key 'global (caddr split)))))
                      (`("config" "-z" "--get-all" "--include" ,key)
                       (when (stringp key)
                         (lambda ()
                           (gitoxide-magit--config-get-all
-                           key nil (caddr split)))))
+                           key 'all (caddr split)))))
+                     (`("config" "--bool" "--include" ,key)
+                      (when (stringp key)
+                        (lambda ()
+                          (gitoxide-magit--config-bool
+                           key 'all (caddr split)))))
                      ('("worktree" "list" "--porcelain" "-z")
                       (lambda ()
                         (gitoxide-magit--worktree-list-porcelain)))

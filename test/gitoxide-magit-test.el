@@ -91,6 +91,55 @@
       (when (file-exists-p stderr-file)
         (delete-file stderr-file)))))
 
+(defun gitoxide-magit-test--git-env-result (directory &rest args)
+  "Run git in DIRECTORY with ARGS using the current environment.
+Return status, stdout and stderr."
+  (let ((default-directory directory)
+        (stderr-file (make-temp-file "gitoxide-magit-test-stderr-")))
+    (delete-file stderr-file)
+    (unwind-protect
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (let ((status (apply #'call-process "git" nil
+                               (list t stderr-file) nil args)))
+            (list :status status
+                  :stdout (buffer-substring-no-properties
+                           (point-min) (point-max))
+                  :stderr (if (file-exists-p stderr-file)
+                              (with-temp-buffer
+                                (set-buffer-multibyte nil)
+                                (insert-file-contents-literally stderr-file)
+                                (buffer-substring-no-properties
+                                 (point-min) (point-max)))
+                            ""))))
+      (when (file-exists-p stderr-file)
+        (delete-file stderr-file)))))
+
+(defun gitoxide-magit-test--batch-eval (expression)
+  "Evaluate EXPRESSION in a fresh Emacs batch process and return its value.
+The module reads the process environment it was started with, not Emacs's
+`process-environment', so environment-sensitive queries need a child Emacs."
+  (let* ((emacs (expand-file-name invocation-name invocation-directory))
+         (libraries (delq nil (list (locate-library "gitoxide-magit")
+                                    (locate-library "gitoxide-core"))))
+         (directories
+          (delete-dups (mapcar #'file-name-directory libraries)))
+         (arguments
+          (append (list "--batch" "-Q")
+                  (mapcan (lambda (directory)
+                            (list "-L" directory))
+                          directories)
+                  (list "--eval"
+                        (format "(let ((value %s)) (prin1 value))"
+                                expression)))))
+    (with-temp-buffer
+      (let ((status (apply #'call-process emacs nil t nil arguments)))
+        (unless (zerop status)
+          (error "Batch Emacs failed with status %s: %s"
+                 status (buffer-string)))
+        (goto-char (point-min))
+        (read (current-buffer))))))
+
 (defun gitoxide-magit-test--assert-result (result expected)
   "Assert module RESULT matches external Git EXPECTED."
   (should result)
@@ -187,6 +236,58 @@
                      (append globals '("symbolic-ref" "--short" "HEAD")))))
         (should result)
         (should (equal (plist-get result :stdout) "other\n"))))))
+
+(ert-deftest gitoxide-magit-test-for-each-ref-symref-short ()
+  "Compare for-each-ref symref short format output with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (head (plist-get fixture :head))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false")))
+      (gitoxide-test--git dir "update-ref" "refs/remotes/origin/main" head)
+      (gitoxide-test--git dir "symbolic-ref" "refs/remotes/origin/HEAD"
+                          "refs/remotes/origin/main")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/alias"
+                          "refs/heads/main")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/chain"
+                          "refs/heads/alias")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/dangling"
+                          "refs/heads/missing")
+      (gitoxide-test--git dir "branch" "origin/main")
+      (gitoxide-test--git dir "branch" "upstream")
+      (gitoxide-test--git dir "update-ref" "refs/remotes/upstream/main" head)
+      (gitoxide-test--git dir "symbolic-ref" "refs/remotes/upstream/HEAD"
+                          "refs/remotes/upstream/main")
+      (gitoxide-test--git dir "branch" "stash")
+      (gitoxide-test--git dir "branch" "foo/bar")
+      (gitoxide-test--git dir "tag" "foo/bar")
+      (gitoxide-test--git dir "tag" "main")
+      (gitoxide-test--git dir "tag" "feature")
+      (gitoxide-test--git dir "update-ref" "refs/heads/nested/topic" head)
+      (gitoxide-test--git dir "update-ref" "refs/stash" head)
+      (gitoxide-test--git dir "update-ref" "refs/foo/bar" head)
+      (gitoxide-test--git dir "update-ref" "refs/notes/commits" head)
+      (clrhash gitoxide-magit--repositories)
+      (dolist (pattern '("refs/heads" "refs/remotes" "refs/tags"
+                         "refs/remotes/origin/HEAD" "refs/stash"
+                         "refs/foo/bar" "refs/notes/commits"))
+        (let* ((args (append globals
+                             (list "for-each-ref"
+                                   "--format=%(symref)%(refname:short)"
+                                   pattern)))
+               (expected (apply #'gitoxide-magit-test--git-bytes
+                                dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (should result)
+          (should (equal (plist-get result :stdout) expected))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals
+                           '("for-each-ref"
+                             "--format=%(symref)%(refname:short)"
+                             "--sort=refname")))))))
 
 (ert-deftest gitoxide-magit-test-unmatched-command-logs ()
   "Log unmatched command shapes before external fallback."
@@ -1101,6 +1202,87 @@
              (expected (apply #'gitoxide-magit-test--git-result dir args))
              (result (gitoxide-magit-test--invoke args)))
         (gitoxide-magit-test--assert-result result expected))))))
+
+(ert-deftest gitoxide-magit-test-config-bool ()
+  "Compare config --bool --include queries with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false")))
+      (gitoxide-test--git dir "config" "extensions.worktreeConfig" "true")
+      (gitoxide-test--git dir "config" "test.bool" "yes")
+      (write-region
+       "\n[test]\n\timplicit\n\tinvalid = nope\n\tmulti = true\n\tmulti = false\n"
+       nil (expand-file-name ".git/config" dir) t 'quiet)
+      (clrhash gitoxide-magit--repositories)
+      (gitoxide-magit-clear-cache)
+      (dolist (query
+               (list
+                '("config" "--bool" "--include"
+                  "extensions.worktreeConfig")
+                '("config" "--bool" "--include" "test.bool")
+                '("config" "--bool" "--include" "test.implicit")
+                '("config" "--bool" "--include" "test.multi")
+                '("config" "--bool" "--include" "test.missing")
+                '("config" "--bool" "--include" "test.invalid")
+                '("config" "--bool" "--include" "log.showSignature")))
+        (let* ((args (append globals query))
+               (expected (apply #'gitoxide-magit-test--git-result dir args))
+               (result (gitoxide-magit-test--invoke args)))
+          (gitoxide-magit-test--assert-result result expected)
+          (when (or (/= (plist-get expected :status) 0)
+                    (not (string-empty-p (plist-get expected :stderr))))
+            (should (eq (plist-get result :trusted) t))))))))
+
+(ert-deftest gitoxide-magit-test-config-global ()
+  "Compare config --global --get-all --include with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((root (plist-get fixture :root))
+           (dir (plist-get fixture :dir))
+           (default-directory dir)
+           (global-config (expand-file-name "global.config" root))
+           (included-config (expand-file-name "included.config" root))
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"))
+           (process-environment
+            (append (list (concat "GIT_CONFIG_GLOBAL=" global-config)
+                          "GIT_CONFIG_NOSYSTEM=1"
+                          "GIT_TERMINAL_PROMPT=0")
+                    process-environment)))
+      (write-region
+       "[branch \"main\"]\n\trebase = interactive\n\tpushRemote = origin\n"
+       nil global-config nil 'quiet)
+      (write-region "[include]\n\tpath = included.config\n"
+                    nil global-config t 'quiet)
+      (write-region "[branch \"main\"]\n\trebase = included\n"
+                    nil included-config nil 'quiet)
+      (gitoxide-test--git dir "config" "branch.main.rebase" "local")
+      (let* ((queries
+              (list
+               '("config" "--global" "-z" "--get-all" "--include"
+                 "branch.main.rebase")
+               '("config" "--global" "-z" "--get-all" "--include"
+                 "branch.main.pushRemote")
+               '("config" "--global" "-z" "--get-all" "--include"
+                 "pull.rebase")))
+             (args (mapcar (lambda (query) (append globals query))
+                           queries))
+             (expression
+              (format
+               "(progn (require 'gitoxide-magit)\n (let ((default-directory %S))\n (prin1 (mapcar (lambda (args)\n (funcall (gitoxide-magit--match args)))\n '%S))))"
+               dir args))
+             (results (gitoxide-magit-test--batch-eval expression)))
+        (dolist (pair (cl-mapcar #'cons results args))
+          (let ((expected
+                 (apply #'gitoxide-magit-test--git-env-result
+                        dir (cdr pair))))
+            (gitoxide-magit-test--assert-result (car pair) expected)
+            (when (eql (plist-get expected :status) 1)
+              (should (eq (plist-get (car pair) :trusted) t)))))))))
 
 (ert-deftest gitoxide-magit-test-symbolic-ref-full ()
   "Compare symbolic-ref output and failures with Git."

@@ -26,9 +26,11 @@ An optional ~gitoxide-magit.el~ adapter serves selected read-only Magit calls th
 ~magit-process-git~ with an ~:around~ advice.  It serves a strict whitelist of
 read-only shapes (~rev-parse~, including ~--verify --abbrev-ref~ and
 ~--verify --symbolic-full-name~; ~symbolic-ref~; ~cat-file~; ~rev-list~;
-~for-each-ref~; ~branch --merged/--contains~; ~describe --contains~ and
-~--long --tags~; ~name-rev~; ~config --list -z~ and
-~config --get-all --include~; ~merge-base --is-ancestor~;
+~for-each-ref~ (~%(refname)~ and ~%(symref)%(refname:short)~);
+~branch --merged/--contains~; ~describe --contains~ and
+~--long --tags~; ~name-rev~; ~config --list -z~,
+~config --get-all --include~ in local, global and merged scopes, and
+~config --bool --include~; ~merge-base --is-ancestor~;
 ~ls-files --error-unmatch~; ~worktree list --porcelain -z~; stash ~reflog~;
 and supported ~log~ formats and two-dot revision ranges) and falls back to
 Magit's external Git process for everything else, including untrusted
@@ -40,8 +42,8 @@ Unmatched command shapes report an external fallback with
 ~diff~, ~show~, ~status~ and ~update-index --refresh~ shapes so they fall back
 silently.  Module-detected failures for config, symbolic refs, describe,
 name-rev, rev-parse, merge-base and ls-files are served and cached as trusted
-results.  ~config --list -z~ and ~config --get-all~ emit resolved config
-includes like Git.
+results.  ~config --list -z~, ~config --get-all~ and ~config --bool~ emit
+resolved config includes like Git.
 
 Successful results and trusted failures are memoized by repository state
 token plus effective arguments.  The token covers HEAD, references, shallow
