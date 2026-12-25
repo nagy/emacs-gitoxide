@@ -940,6 +940,14 @@ Log unmatched command shapes before falling back."
                                "--no-prefix" "--numstat" "--stat"
                                "--no-ext-diff" ,rev "--")
                       (when (stringp rev) nil))
+                     ('("status" "-z") nil)
+                     (`("status" "-z" ,path)
+                      (if (and (stringp path)
+                               (not (string-prefix-p "-" path)))
+                          nil
+                        (message "gitoxide-magit: external fallback for %S"
+                                 (cons command rest))
+                        nil))
                      ('("status" "-z" "--porcelain"
                                 "--untracked-files=normal" "--")
                       nil)

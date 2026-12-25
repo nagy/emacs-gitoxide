@@ -1618,6 +1618,8 @@ The module reads the process environment it was started with, not Emacs's
                  '("show" "--ita-visible-in-index" "-p" "--format="
                    "--no-prefix" "--numstat" "--stat" "--no-ext-diff"
                    "master^{commit}" "--")
+                 '("status" "-z")
+                 '("status" "-z" "emacs/nagy-exwm.el")
                  '("status" "-z" "--porcelain" "--untracked-files=normal" "--")
                  '("update-index" "--refresh")))
     (let ((messages nil))
