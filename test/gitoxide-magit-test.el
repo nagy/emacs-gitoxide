@@ -312,6 +312,8 @@ The module reads the process environment it was started with, not Emacs's
                (lambda (_) (lambda () (error "Boom"))))
               ((symbol-function 'gitoxide-magit--usable-p)
                (lambda () t))
+              ((symbol-function 'gitoxide-magit--outside-repository-p)
+               (lambda () nil))
               ((symbol-function 'gitoxide-magit--supported-destination-p)
                #'null))
       (should (equal
@@ -955,6 +957,28 @@ The module reads the process environment it was started with, not Emacs's
         (gitoxide-magit-mode -1))))
   (should-not (advice-member-p #'gitoxide-magit--around-process-git
                                'magit-process-git)))
+
+(ert-deftest gitoxide-magit-test-outside-repository-fallback ()
+  "Fall back silently outside a Git repository."
+  (let* ((dir (make-temp-file "gitoxide-magit-outside-" t))
+         (default-directory (file-name-as-directory dir))
+         (fallback (lambda (&rest args) (list :fallback args)))
+         (messages nil))
+    (unwind-protect
+        (progn
+          (clrhash gitoxide-magit--repositories)
+          (cl-letf (((symbol-function 'message)
+                     (lambda (format-string &rest arguments)
+                       (push (apply #'format format-string arguments)
+                             messages)))
+                    ((symbol-function 'gitoxide-magit--usable-p)
+                     (lambda () t)))
+            (should (equal
+                     (gitoxide-magit--around-process-git
+                      fallback nil "rev-parse" "--show-toplevel")
+                     '(:fallback (nil "rev-parse" "--show-toplevel")))))
+          (should-not messages))
+      (delete-directory dir t))))
 
 (ert-deftest gitoxide-magit-test-fallback-and-mode ()
   "Check unsupported calls fall back and the mode toggles advice."

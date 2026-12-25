@@ -77,8 +77,10 @@ module failures.  Supported log formats resolve `%aN`, `%aE`, `%cN` and
 `%cE` through `gix` mailmap.  Unmatched command
 shapes log an external-fallback message; the allow list in
 `gitoxide-magit--match` marks known shapes that fall back silently, including
-`diff`, `show`, `status` and `update-index --refresh`.  Module-detected
-failures for config, symbolic refs, describe, name-rev, rev-parse, merge-base
+`diff`, `show`, `status` and `update-index --refresh`.  Module errors log
+before fallback unless no repository is discoverable above
+`default-directory`.  Module-detected failures for config, symbolic refs,
+describe, name-rev, rev-parse, merge-base
 and ls-files are trusted results served without fallback.  `config --list -z`,
 `config --get-all` and `config --bool` emit resolved includes like Git.
 Successful command

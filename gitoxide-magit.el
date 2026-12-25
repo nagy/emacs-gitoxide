@@ -1068,6 +1068,14 @@ Memoize negative `describe --contains' results for EFFECTIVE."
              (or (plist-get result :stderr) ""))
             status))))))
 
+(defun gitoxide-magit--outside-repository-p ()
+  "Return non-nil when no repository can be discovered above `default-directory'."
+  (condition-case nil
+      (progn
+        (gitoxide-discover default-directory)
+        nil)
+    (error t)))
+
 (defun gitoxide-magit--usable-p ()
   "Return non-nil when the interceptor can run for this call."
   (and gitoxide-magit-mode
@@ -1095,7 +1103,9 @@ FUNCTION whenever the call is unsupported or the module fails."
                (condition-case error
                    (funcall handler)
                  (error
-                  (message "gitoxide-magit fallback: %S" error)
+                  (unless (gitoxide-magit--outside-repository-p)
+                    (message "gitoxide-magit fallback for %S: %S"
+                             effective error))
                   nil))))
           (if (not result)
               (gitoxide-magit--fallback function destination args effective)
