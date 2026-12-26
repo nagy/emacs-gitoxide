@@ -333,6 +333,38 @@ The module reads the process environment it was started with, not Emacs's
                    (append globals
                            '("for-each-ref" "--count=x" "refs/bugs")))))))
 
+(ert-deftest gitoxide-magit-test-for-each-ref-sort-version ()
+  "Compare version-sorted for-each-ref output with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false")))
+      (dolist (tag '("v1.0.0" "v1.0.0-rc1" "v1.0.0-rc2" "v1.0.0-alpha"
+                     "v1.0.2" "v1.0.10" "v1.1" "v2" "v1.01" "v1.1.0"))
+        (gitoxide-test--git dir "tag" tag))
+      (clrhash gitoxide-magit--repositories)
+      (dolist (args
+               '(("for-each-ref"
+                  "--format=%(symref)%(refname:short)"
+                  "--sort=-version:refname" "refs/tags")
+                 ("for-each-ref"
+                  "--format=%(symref)%(refname:short)"
+                  "--sort=version:refname" "refs/tags")
+                 ("for-each-ref" "--format=%(refname)"
+                  "--sort=-version:refname" "refs/tags")
+                 ("for-each-ref" "--sort=-version:refname" "refs/tags")
+                 ("for-each-ref" "--sort=-version:refname"
+                  "--count=3" "refs/tags")))
+        (let* ((full (append globals args))
+               (expected (apply #'gitoxide-magit-test--git-bytes
+                                dir full))
+               (result (gitoxide-magit-test--invoke full)))
+          (should result)
+          (should (equal (plist-get result :stdout) expected)))))))
+
 (ert-deftest gitoxide-magit-test-unmatched-command-logs ()
   "Log unmatched command shapes before external fallback."
   (let ((messages nil))

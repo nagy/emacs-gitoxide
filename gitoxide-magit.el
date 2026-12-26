@@ -502,6 +502,85 @@ Serve unresolved revisions as trusted failures."
        (if (string-suffix-p "/" pattern) pattern (concat pattern "/"))
        name)))
 
+(defun gitoxide-magit--version-digit-p (char)
+  "Return non-nil when CHAR is an ASCII digit."
+  (and (>= char ?0) (<= char ?9)))
+
+(defun gitoxide-magit--version-char-class (char)
+  "Return Git's version sort character class for CHAR."
+  (cond ((= char ?0) 2)
+        ((gitoxide-magit--version-digit-p char) 1)
+        (t 0)))
+
+(defun gitoxide-magit--version-compare (left right)
+  "Compare LEFT and RIGHT like Git's `version:refname' sort."
+  (let* ((left-length (length left))
+         (right-length (length right))
+         (left-index 1)
+         (right-index 1)
+         (left-char (if (< 0 left-length) (aref left 0) 0))
+         (right-char (if (< 0 right-length) (aref right 0) 0))
+         (state (gitoxide-magit--version-char-class left-char)))
+    (while (and (= left-char right-char) (/= left-char 0))
+      (setq state (aref [0 3 9 0 3 3 0 6 6 0 6 9] state)
+            left-char (if (< left-index left-length)
+                          (aref left left-index) 0)
+            right-char (if (< right-index right-length)
+                           (aref right right-index) 0)
+            left-index (1+ left-index)
+            right-index (1+ right-index)
+            state (+ state (gitoxide-magit--version-char-class left-char))))
+    (if (= left-char right-char)
+        0
+      (let* ((diff (- left-char right-char))
+             (result
+              (aref [2 2 2
+                     2 3 2
+                     2 2 2
+                     2 -1 -1
+                     1 3 3
+                     1 3 3
+                     2 2 2
+                     2 2 2
+                     2 2 2
+                     2 1 1
+                     -1 2 2
+                     -1 2 2]
+                    (+ (* state 3)
+                       (gitoxide-magit--version-char-class right-char)))))
+        (cond
+         ((= result 2) diff)
+         ((= result 3)
+          (catch 'version-compare-done
+            (while (and (< left-index left-length)
+                        (gitoxide-magit--version-digit-p
+                         (aref left left-index)))
+              (setq left-index (1+ left-index))
+              (unless (and (< right-index right-length)
+                           (gitoxide-magit--version-digit-p
+                            (aref right right-index)))
+                (throw 'version-compare-done 1))
+              (setq right-index (1+ right-index)))
+            (if (and (< right-index right-length)
+                     (gitoxide-magit--version-digit-p
+                      (aref right right-index)))
+                -1
+              diff)))
+         (t result))))))
+
+(defun gitoxide-magit--for-each-ref-lessp (left right sort-order)
+  "Return non-nil when ref name LEFT sorts before RIGHT.
+SORT-ORDER is nil or a version sort direction."
+  (let ((cmp (if sort-order
+                 (gitoxide-magit--version-compare left right)
+               (cond ((string< left right) -1)
+                     ((string< right left) 1)
+                     (t 0)))))
+    (cond
+     ((zerop cmp) (string< left right))
+     ((eq sort-order 'version-desc) (> cmp 0))
+     (t (< cmp 0)))))
+
 (defun gitoxide-magit--for-each-ref-refs ()
   "Return `for-each-ref' refs as an alist of NAME and REF."
   (mapcar (lambda (ref)
@@ -522,6 +601,8 @@ Serve unresolved revisions as trusted failures."
         (seen-format nil)
         (count nil)
         (seen-count nil)
+        (sort-order nil)
+        (seen-sort nil)
         (pattern nil)
         (valid t))
     (dolist (arg args)
@@ -532,6 +613,16 @@ Serve unresolved revisions as trusted failures."
           (setq seen-count t
                 count (string-to-number (match-string 1 arg)))))
        ((string-prefix-p "--count=" arg)
+        (setq valid nil))
+       ((member arg '("--sort=version:refname"
+                      "--sort=-version:refname"))
+        (if seen-sort
+            (setq valid nil)
+          (setq seen-sort t
+                sort-order (if (string-prefix-p "--sort=-" arg)
+                               'version-desc
+                             'version-asc))))
+       ((string-prefix-p "--sort=" arg)
         (setq valid nil))
        ((string-prefix-p "--format=" arg)
         (if seen-format
@@ -549,11 +640,13 @@ Serve unresolved revisions as trusted failures."
           (setq valid nil)))
        (t (setq valid nil))))
     (when (and valid pattern (not (eq format 'invalid)))
-      (list :format format :pattern pattern :count count))))
+      (list :format format :pattern pattern :count count
+            :sort sort-order))))
 
-(defun gitoxide-magit--for-each-ref-refname (pattern &optional count)
+(defun gitoxide-magit--for-each-ref-refname
+    (pattern &optional count sort-order)
   "Return `for-each-ref --format=%(refname)' output for PATTERN.
-Limit output to COUNT refs when COUNT is positive."
+Limit output to COUNT refs and sort by SORT-ORDER."
   (let ((names
          (gitoxide-magit--for-each-ref-truncate
           (sort
@@ -563,7 +656,9 @@ Limit output to COUNT refs when COUNT is positive."
                                name pattern)
                               name)))
                      (gitoxide-magit--for-each-ref-refs))
-           #'string<)
+           (lambda (left right)
+             (gitoxide-magit--for-each-ref-lessp
+              left right sort-order)))
           count)))
     (if names
         (concat (mapconcat #'identity names "\n") "\n")
@@ -580,8 +675,9 @@ SEEN prevents following cycles."
            target refs (cons name seen))
         name))))
 
-(defun gitoxide-magit--for-each-ref-default (pattern count)
-  "Return default `for-each-ref' output for PATTERN limited by COUNT."
+(defun gitoxide-magit--for-each-ref-default (pattern count sort-order)
+  "Return default `for-each-ref' output for PATTERN limited by COUNT.
+Sort by SORT-ORDER."
   (let* ((repository (gitoxide-magit--repository))
          (handle (gitoxide-repository--handle repository))
          (refs (gitoxide-magit--for-each-ref-refs))
@@ -600,8 +696,10 @@ SEEN prevents following cycles."
               (push (cons name id) entries))))))
     (let ((entries
            (gitoxide-magit--for-each-ref-truncate
-            (sort entries (lambda (left right)
-                            (string< (car left) (car right))))
+            (sort entries
+                  (lambda (left right)
+                    (gitoxide-magit--for-each-ref-lessp
+                     (car left) (car right) sort-order)))
             count)))
       (if entries
           (concat
@@ -658,9 +756,10 @@ SEEN prevents following cycles."
                 (gitoxide-magit--for-each-ref-short-candidates name))
       name))
 
-(defun gitoxide-magit--for-each-ref-symref-short (pattern &optional count)
+(defun gitoxide-magit--for-each-ref-symref-short
+    (pattern &optional count sort-order)
   "Return `for-each-ref --format=%(symref)%(refname:short)' output for PATTERN.
-Limit output to COUNT refs when COUNT is positive."
+Limit output to COUNT refs and sort by SORT-ORDER."
   (let* ((refs (gitoxide-magit--for-each-ref-refs))
          (all-names (make-hash-table :test 'equal)))
     (dolist (entry refs)
@@ -686,7 +785,9 @@ Limit output to COUNT refs when COUNT is positive."
                             (gitoxide-magit--for-each-ref-short-name
                              name all-names))))))
               refs)
-             (lambda (left right) (string< (car left) (car right))))
+             (lambda (left right)
+               (gitoxide-magit--for-each-ref-lessp
+                (car left) (car right) sort-order)))
             count)))
       (if entries
           (concat (mapconcat #'cdr entries "\n") "\n")
@@ -975,18 +1076,19 @@ Log unmatched command shapes before falling back."
                                   args)))
                           (lambda ()
                             (let ((pattern (plist-get parsed :pattern))
-                                  (count (plist-get parsed :count)))
+                                  (count (plist-get parsed :count))
+                                  (sort-order (plist-get parsed :sort)))
                               (gitoxide-magit--ok
                                (pcase (plist-get parsed :format)
                                  ('refname
                                   (gitoxide-magit--for-each-ref-refname
-                                   pattern count))
+                                   pattern count sort-order))
                                  ('symref-short
                                   (gitoxide-magit--for-each-ref-symref-short
-                                   pattern count))
+                                   pattern count sort-order))
                                  (_
                                   (gitoxide-magit--for-each-ref-default
-                                   pattern count))))))
+                                   pattern count sort-order))))))
                         (message "gitoxide-magit: external fallback for %S"
                                  (cons command rest))
                         nil))

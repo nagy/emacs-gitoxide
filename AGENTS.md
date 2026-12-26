@@ -66,7 +66,7 @@ tag lookup rejects lightweight tags with `user-error`.
 with `pcase`, serves simple queries, `branch --merged`/`--contains`,
 `describe --contains` and `--long --tags`, `name-rev`,
 `for-each-ref` with default, `%(refname)` or `%(symref)%(refname:short)`
-format and `--count=<n>`,
+format, `--count=<n>` and `--sort=[-]version:refname`,
 `config --list -z`, `config --get-all --include` in local, global and merged
 scopes, `config --bool --include`, `merge-base
 --is-ancestor`, `ls-files --error-unmatch`, `worktree list --porcelain -z`,
