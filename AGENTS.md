@@ -65,7 +65,8 @@ tag lookup rejects lightweight tags with `user-error`.
 `magit-process-git` with `:around`.  It matches exact read-only argv shapes
 with `pcase`, serves simple queries, `branch --merged`/`--contains`,
 `describe --contains` and `--long --tags`, `name-rev`,
-`for-each-ref` with `%(refname)` or `%(symref)%(refname:short)`,
+`for-each-ref` with default, `%(refname)` or `%(symref)%(refname:short)`
+format and `--count=<n>`,
 `config --list -z`, `config --get-all --include` in local, global and merged
 scopes, `config --bool --include`, `merge-base
 --is-ancestor`, `ls-files --error-unmatch`, `worktree list --porcelain -z`,

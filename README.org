@@ -26,7 +26,8 @@ An optional ~gitoxide-magit.el~ adapter serves selected read-only Magit calls th
 ~magit-process-git~ with an ~:around~ advice.  It serves a strict whitelist of
 read-only shapes (~rev-parse~, including ~--verify --abbrev-ref~ and
 ~--verify --symbolic-full-name~; ~symbolic-ref~; ~cat-file~; ~rev-list~;
-~for-each-ref~ (~%(refname)~ and ~%(symref)%(refname:short)~);
+~for-each-ref~ (default format, ~%(refname)~,
+~%(symref)%(refname:short)~ and ~--count=<n>~);
 ~branch --merged/--contains~; ~describe --contains~ and
 ~--long --tags~; ~name-rev~; ~config --list -z~,
 ~config --get-all --include~ in local, global and merged scopes, and

@@ -289,6 +289,50 @@ The module reads the process environment it was started with, not Emacs's
                              "--format=%(symref)%(refname:short)"
                              "--sort=refname")))))))
 
+(ert-deftest gitoxide-magit-test-for-each-ref-count ()
+  "Compare for-each-ref --count output for supported formats with Git."
+  (gitoxide-test-with-repo fixture
+    (let* ((dir (plist-get fixture :dir))
+           (head (plist-get fixture :head))
+           (default-directory dir)
+           (globals '("--no-pager" "--literal-pathspecs"
+                      "-c" "core.preloadIndex=true"
+                      "-c" "log.showSignature=false"
+                      "-c" "color.ui=false")))
+      (gitoxide-test--git dir "update-ref" "refs/bugs/b1" head)
+      (gitoxide-test--git dir "update-ref" "refs/bugs/b2" head)
+      (gitoxide-test--git dir "update-ref" "refs/bugs/b3" head)
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/alias"
+                          "refs/heads/main")
+      (gitoxide-test--git dir "symbolic-ref" "refs/heads/dangling"
+                          "refs/heads/missing")
+      (clrhash gitoxide-magit--repositories)
+      (dolist (args
+               '(("for-each-ref" "--count=1" "refs/bugs")
+                 ("for-each-ref" "--count=2" "refs/bugs")
+                 ("for-each-ref" "--count=0" "refs/bugs")
+                 ("for-each-ref" "--count=2" "refs/heads")
+                 ("for-each-ref" "--count=2"
+                   "--format=%(refname)" "refs/bugs")
+                 ("for-each-ref" "--format=%(refname)"
+                   "--count=2" "refs/bugs")
+                 ("for-each-ref" "--count=1"
+                   "--format=%(symref)%(refname:short)" "refs/heads")
+                 ("for-each-ref" "--format=%(symref)%(refname:short)"
+                   "--count=2" "refs/heads")))
+        (let* ((full (append globals args))
+               (expected (apply #'gitoxide-magit-test--git-bytes
+                                dir full))
+               (result (gitoxide-magit-test--invoke full)))
+          (should result)
+          (should (equal (plist-get result :stdout) expected))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals
+                           '("for-each-ref" "--count=-1" "refs/bugs"))))
+      (should-not (gitoxide-magit-test--invoke
+                   (append globals
+                           '("for-each-ref" "--count=x" "refs/bugs")))))))
+
 (ert-deftest gitoxide-magit-test-unmatched-command-logs ()
   "Log unmatched command shapes before external fallback."
   (let ((messages nil))

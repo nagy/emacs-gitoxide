@@ -510,16 +510,61 @@ Serve unresolved revisions as trusted failures."
                      (gitoxide-magit--repository) "refs/")
                     'list)))
 
-(defun gitoxide-magit--for-each-ref-refname (pattern)
-  "Return `for-each-ref --format=%(refname)' output for PATTERN."
+(defun gitoxide-magit--for-each-ref-truncate (items count)
+  "Return ITEMS truncated to COUNT when COUNT is positive."
+  (if (and (integerp count) (> count 0))
+      (seq-take items count)
+    items))
+
+(defun gitoxide-magit--parse-for-each-ref-args (args)
+  "Parse supported `for-each-ref' ARGS, returning a plist or nil."
+  (let ((format nil)
+        (seen-format nil)
+        (count nil)
+        (seen-count nil)
+        (pattern nil)
+        (valid t))
+    (dolist (arg args)
+      (cond
+       ((string-match "\\`--count=\\([0-9]+\\)\\'" arg)
+        (if seen-count
+            (setq valid nil)
+          (setq seen-count t
+                count (string-to-number (match-string 1 arg)))))
+       ((string-prefix-p "--count=" arg)
+        (setq valid nil))
+       ((string-prefix-p "--format=" arg)
+        (if seen-format
+            (setq valid nil)
+          (setq seen-format t
+                format
+                (pcase arg
+                  ("--format=%(refname)" 'refname)
+                  ("--format=%(symref)%(refname:short)" 'symref-short)
+                  (_ 'invalid)))))
+       ((and (not (string-prefix-p "-" arg))
+             (not pattern))
+        (if (gitoxide-magit--for-each-ref-pattern-p arg)
+            (setq pattern arg)
+          (setq valid nil)))
+       (t (setq valid nil))))
+    (when (and valid pattern (not (eq format 'invalid)))
+      (list :format format :pattern pattern :count count))))
+
+(defun gitoxide-magit--for-each-ref-refname (pattern &optional count)
+  "Return `for-each-ref --format=%(refname)' output for PATTERN.
+Limit output to COUNT refs when COUNT is positive."
   (let ((names
-         (sort
-          (seq-keep (lambda (entry)
-                      (let ((name (car entry)))
-                        (and (gitoxide-magit--for-each-ref-match-p name pattern)
-                             name)))
-                    (gitoxide-magit--for-each-ref-refs))
-          #'string<)))
+         (gitoxide-magit--for-each-ref-truncate
+          (sort
+           (seq-keep (lambda (entry)
+                       (let ((name (car entry)))
+                         (and (gitoxide-magit--for-each-ref-match-p
+                               name pattern)
+                              name)))
+                     (gitoxide-magit--for-each-ref-refs))
+           #'string<)
+          count)))
     (if names
         (concat (mapconcat #'identity names "\n") "\n")
       "")))
@@ -534,6 +579,41 @@ SEEN prevents following cycles."
           (gitoxide-magit--for-each-ref-resolve-symref
            target refs (cons name seen))
         name))))
+
+(defun gitoxide-magit--for-each-ref-default (pattern count)
+  "Return default `for-each-ref' output for PATTERN limited by COUNT."
+  (let* ((repository (gitoxide-magit--repository))
+         (handle (gitoxide-repository--handle repository))
+         (refs (gitoxide-magit--for-each-ref-refs))
+         (entries nil))
+    (dolist (entry refs)
+      (let ((name (car entry))
+            (ref (cdr entry)))
+        (when (gitoxide-magit--for-each-ref-match-p name pattern)
+          (let* ((resolved (if (gitoxide-ref-symbolic-target ref)
+                               (gitoxide-magit--for-each-ref-resolve-symref
+                                name refs nil)
+                             name))
+                 (target (and resolved (assoc resolved refs)))
+                 (id (and target (gitoxide-ref-id (cdr target)))))
+            (when id
+              (push (cons name id) entries))))))
+    (let ((entries
+           (gitoxide-magit--for-each-ref-truncate
+            (sort entries (lambda (left right)
+                            (string< (car left) (car right))))
+            count)))
+      (if entries
+          (concat
+           (mapconcat
+            (lambda (entry)
+              (let* ((name (car entry))
+                     (id (cdr entry))
+                     (kind (gitoxide-core-object-kind handle id)))
+                (concat id " " kind "\t" name)))
+            entries "\n")
+           "\n")
+        ""))))
 
 (defun gitoxide-magit--for-each-ref-short-candidates (name)
   "Return short-name candidates for ref NAME, most specific first."
@@ -578,33 +658,36 @@ SEEN prevents following cycles."
                 (gitoxide-magit--for-each-ref-short-candidates name))
       name))
 
-(defun gitoxide-magit--for-each-ref-symref-short (pattern)
-  "Return `for-each-ref --format=%(symref)%(refname:short)' output for PATTERN."
+(defun gitoxide-magit--for-each-ref-symref-short (pattern &optional count)
+  "Return `for-each-ref --format=%(symref)%(refname:short)' output for PATTERN.
+Limit output to COUNT refs when COUNT is positive."
   (let* ((refs (gitoxide-magit--for-each-ref-refs))
          (all-names (make-hash-table :test 'equal)))
     (dolist (entry refs)
       (puthash (car entry) t all-names))
     (let ((entries
-           (sort
-            (seq-keep
-             (lambda (entry)
-               (let ((name (car entry))
-                     (ref (cdr entry)))
-                 (when (gitoxide-magit--for-each-ref-match-p name pattern)
-                   (if (gitoxide-ref-symbolic-target ref)
-                       (when-let* ((target
-                                    (gitoxide-magit--for-each-ref-resolve-symref
-                                     name refs nil)))
-                         (cons name
-                               (concat
-                                target
-                                (gitoxide-magit--for-each-ref-short-name
-                                 name all-names))))
-                     (cons name
-                           (gitoxide-magit--for-each-ref-short-name
-                            name all-names))))))
-             refs)
-            (lambda (left right) (string< (car left) (car right))))))
+           (gitoxide-magit--for-each-ref-truncate
+            (sort
+             (seq-keep
+              (lambda (entry)
+                (let ((name (car entry))
+                      (ref (cdr entry)))
+                  (when (gitoxide-magit--for-each-ref-match-p name pattern)
+                    (if (gitoxide-ref-symbolic-target ref)
+                        (when-let* ((target
+                                     (gitoxide-magit--for-each-ref-resolve-symref
+                                      name refs nil)))
+                          (cons name
+                                (concat
+                                 target
+                                 (gitoxide-magit--for-each-ref-short-name
+                                  name all-names))))
+                      (cons name
+                            (gitoxide-magit--for-each-ref-short-name
+                             name all-names))))))
+              refs)
+             (lambda (left right) (string< (car left) (car right))))
+            count)))
       (if entries
           (concat (mapconcat #'cdr entries "\n") "\n")
         ""))))
@@ -886,18 +969,27 @@ Log unmatched command shapes before falling back."
                                    (gitoxide-magit--repository))
                             (gitoxide-magit--ok
                              (gitoxide-magit--rev-list-parents spec))))))
-                     (`("for-each-ref" "--format=%(refname)" ,pattern)
-                      (when (gitoxide-magit--for-each-ref-pattern-p pattern)
-                        (lambda ()
-                          (gitoxide-magit--ok
-                           (gitoxide-magit--for-each-ref-refname pattern)))))
-                     (`("for-each-ref"
-                        "--format=%(symref)%(refname:short)" ,pattern)
-                      (when (gitoxide-magit--for-each-ref-pattern-p pattern)
-                        (lambda ()
-                          (gitoxide-magit--ok
-                           (gitoxide-magit--for-each-ref-symref-short
-                            pattern)))))
+                     (`("for-each-ref" . ,args)
+                      (if-let* ((parsed
+                                 (gitoxide-magit--parse-for-each-ref-args
+                                  args)))
+                          (lambda ()
+                            (let ((pattern (plist-get parsed :pattern))
+                                  (count (plist-get parsed :count)))
+                              (gitoxide-magit--ok
+                               (pcase (plist-get parsed :format)
+                                 ('refname
+                                  (gitoxide-magit--for-each-ref-refname
+                                   pattern count))
+                                 ('symref-short
+                                  (gitoxide-magit--for-each-ref-symref-short
+                                   pattern count))
+                                 (_
+                                  (gitoxide-magit--for-each-ref-default
+                                   pattern count))))))
+                        (message "gitoxide-magit: external fallback for %S"
+                                 (cons command rest))
+                        nil))
                      ('("config" "--list" "-z")
                       (lambda ()
                         (gitoxide-magit--ok
